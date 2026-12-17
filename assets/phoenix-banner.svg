@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 240" width="100%" height="100%">
+  <defs>
+    <linearGradient id="bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#050814"/>
+      <stop offset="45%" stop-color="#0d1428"/>
+      <stop offset="100%" stop-color="#1a0912"/>
+    </linearGradient>
+    <linearGradient id="wave-grad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ee0000" stop-opacity="0.28"/>
+      <stop offset="50%" stop-color="#ff6b00" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#00d4ff" stop-opacity="0.28"/>
+    </linearGradient>
+    <linearGradient id="title-grad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="65%" stop-color="#e2e8f0"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="accent-line" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ee0000"/>
+      <stop offset="50%" stop-color="#ff9500"/>
+      <stop offset="100%" stop-color="#00f3ff"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#38bdf8" stroke-opacity="0.06" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <!-- Background -->
+  <rect width="1200" height="240" rx="14" fill="url(#bg-grad)"/>
+  <rect width="1200" height="240" rx="14" fill="url(#grid)"/>
+
+  <!-- Decorative Wave -->
+  <path d="M0,185 C240,130 480,225 760,175 C960,140 1080,185 1200,155 L1200,240 L0,240 Z" fill="url(#wave-grad)"/>
+  <path d="M0,205 C300,165 600,235 900,190 C1050,168 1130,195 1200,180 L1200,240 L0,240 Z" fill="#00f3ff" fill-opacity="0.06"/>
+
+  <!-- Subtle Border -->
+  <rect x="1.5" y="1.5" width="1197" height="237" rx="13" fill="none" stroke="#1e293b" stroke-width="1.5"/>
+
+  <!-- Top Accent Bar -->
+  <rect x="380" y="42" width="440" height="3" rx="1.5" fill="url(#accent-line)" opacity="0.9"/>
+
+  <!-- Main Title -->
+  <text x="600" y="114" text-anchor="middle" font-family="'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="56" font-weight="800" letter-spacing="1.5" fill="url(#title-grad)">
+    Phoenix-Linux
+  </text>
+
+  <!-- Subtitle -->
+  <text x="600" y="156" text-anchor="middle" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="18" font-weight="500" fill="#94a3b8">
+    Linux Kernel File Integrity Monitoring &amp; Autonomous Self-Healing Daemon
+  </text>
+
+  <!-- Bottom Pill -->
+  <rect x="445" y="178" width="310" height="26" rx="13" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+  <circle cx="465" cy="191" r="4" fill="#10b981"/>
+  <text x="605" y="195" text-anchor="middle" font-family="'JetBrains Mono', Consolas, monospace" font-size="12" font-weight="600" fill="#cbd5e1">
+    C++17  •  sys/inotify  •  OpenSSL SHA-256
+  </text>
+</svg>
