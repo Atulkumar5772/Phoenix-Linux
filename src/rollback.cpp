@@ -5,10 +5,10 @@
 #include <sys/inotify.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <openssl/rand.h>
 #include <cstdio>
 #include <ctime>
 #include <chrono>
-#include <random>
 #include <sstream>
 #include <fstream>
 #include <iostream>
@@ -17,12 +17,19 @@
 namespace fs = std::filesystem;
 
 namespace {
-std::string generateRandomHexSuffix() {
-    std::random_device rd;
-    std::mt19937_64 gen(rd());
-    std::uniform_int_distribution<uint64_t> dis;
+std::string generateSecureHexSuffix() {
+    unsigned char buf[8];
+    if (RAND_bytes(buf, sizeof(buf)) != 1) {
+        // Fallback using time + pid if RAND_bytes ever fails
+        std::ostringstream fb;
+        fb << std::hex << static_cast<unsigned long>(getpid()) << "_"
+           << static_cast<unsigned long>(std::chrono::steady_clock::now().time_since_epoch().count());
+        return fb.str();
+    }
     std::ostringstream oss;
-    oss << std::hex << std::setw(16) << std::setfill('0') << dis(gen);
+    for (unsigned char b : buf) {
+        oss << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(b);
+    }
     return oss.str();
 }
 
@@ -34,6 +41,16 @@ std::string utcTimestampIso() {
     char buf[32];
     std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tmBuf);
     return std::string(buf);
+}
+
+void fsyncParentDir(const fs::path& filePath) {
+    fs::path parent = filePath.parent_path();
+    if (parent.empty()) return;
+    int dirFd = open(parent.c_str(), O_RDONLY | O_DIRECTORY);
+    if (dirFd >= 0) {
+        fsync(dirFd);
+        close(dirFd);
+    }
 }
 } // namespace
 
@@ -156,14 +173,14 @@ bool RollbackEngine::restoreContentAndMetadata(const std::string& filepath, cons
         }
     }
 
-    int srcFd = open(backupPath.c_str(), O_RDONLY | O_NOFOLLOW);
+    int srcFd = open(backupPath.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (srcFd < 0) {
         Logger::critical("Cannot open verified vault backup: " + backupPath);
         failedRollbacks_++;
         return false;
     }
 
-    std::string tempPath = filepath + ".phoenix_tmp." + generateRandomHexSuffix();
+    std::string tempPath = filepath + ".phoenix_tmp." + generateSecureHexSuffix();
     int dstFd = open(tempPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (dstFd < 0) {
         close(srcFd);
@@ -215,9 +232,57 @@ bool RollbackEngine::restoreContentAndMetadata(const std::string& filepath, cons
         failedRollbacks_++;
         return false;
     }
+    fsyncParentDir(filepath);
 
     Logger::restore("PHOENIX RESURRECTION COMPLETE: Restored authentic state for: " + filepath);
     return true;
+}
+
+bool RollbackEngine::restoreMetadataFd(const std::string& filepath,
+                                       const FileMetadata& baseline,
+                                       bool fixOwner,
+                                       bool fixPerm) {
+    int fd = open(filepath.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        // File may have been swapped with a symlink or removed; fall back to full atomic restore
+        return restoreContentAndMetadata(filepath, baseline);
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return restoreContentAndMetadata(filepath, baseline);
+    }
+
+    bool ok = true;
+    // Ownership FIRST, permissions SECOND (preserves SUID/SGID)
+    if (fixOwner) {
+        Logger::warn("OWNERSHIP TAMPER DETECTED: Restoring uid/gid for " + filepath);
+        if (fchown(fd, baseline.uid, baseline.gid) != 0) {
+            Logger::warn("Could not reset fchown on " + filepath + " (requires root)");
+            ok = false;
+        } else {
+            ownershipRollbacks_++;
+            appendAuditEvent("OWNER_TAMPER", filepath, "RESTORED");
+        }
+    }
+    if (fixPerm) {
+        Logger::warn("PERMISSION TAMPER DETECTED: Restoring permissions for " + filepath);
+        if (fchmod(fd, baseline.permissions) != 0) {
+            Logger::warn("Could not reset fchmod on " + filepath);
+            ok = false;
+        } else {
+            permissionRollbacks_++;
+            appendAuditEvent("PERM_TAMPER", filepath, "RESTORED");
+        }
+    }
+
+    close(fd);
+    if (!ok) {
+        failedRollbacks_++;
+        appendAuditEvent("META_TAMPER", filepath, "RESTORE_FAILED");
+    }
+    return ok;
 }
 
 bool RollbackEngine::restoreDirectoryTree(const std::string& dirPath) {
@@ -244,9 +309,47 @@ bool RollbackEngine::restoreDirectoryTree(const std::string& dirPath) {
     return allOk;
 }
 
-void RollbackEngine::reconcileAll() {
+void RollbackEngine::scanDirectoryForUntracked(const std::string& dirPath) {
+    std::error_code ec;
+    if (!fs::exists(dirPath, ec) || !fs::is_directory(dirPath, ec)) return;
+
+    try {
+        for (const auto& entry : fs::recursive_directory_iterator(
+                 dirPath, fs::directory_options::skip_permission_denied)) {
+            std::string entryPath = Vault::normalizeNoFollow(entry.path().string());
+            if (vault_.isInsideVault(entryPath)) continue;
+            if (entry.is_directory()) continue;
+
+            FileMetadata tmp;
+            if (!vault_.getBaseline(entryPath, tmp)) {
+                untrackedAlerts_++;
+                Logger::warn("UNTRACKED FILE DETECTED (not in baseline): " + entryPath);
+                appendAuditEvent("UNTRACKED_FILE", entryPath, "ALERTED");
+            }
+        }
+    } catch (const std::exception& e) {
+        Logger::warn("Untracked dir scan error on " + dirPath + ": " + std::string(e.what()));
+    }
+}
+
+void RollbackEngine::reconcileAll(const std::vector<std::string>& monitoredRoots) {
+    std::vector<std::string> normRoots;
+    normRoots.reserve(monitoredRoots.size());
+    for (const auto& r : monitoredRoots) {
+        normRoots.push_back(Vault::normalizeDir(r));
+    }
+
     auto all = vault_.getAllBaselines();
     for (const auto& meta : all) {
+        bool inScope = false;
+        for (const auto& root : normRoots) {
+            if (Vault::isPathUnder(meta.path, root)) {
+                inScope = true;
+                break;
+            }
+        }
+        if (!inScope) continue;
+
         bool hashMismatch = false, permMismatch = false, ownerMismatch = false;
         if (!vault_.verifyIntegrity(meta.path, hashMismatch, permMismatch, ownerMismatch)) {
             continue;
@@ -264,14 +367,7 @@ void RollbackEngine::reconcileAll() {
         } else if (permMismatch || ownerMismatch) {
             Logger::warn("RECONCILE METADATA DRIFT: " + meta.path);
             if (autoRollback_) {
-                if (permMismatch && chmod(meta.path.c_str(), meta.permissions) == 0) {
-                    permissionRollbacks_++;
-                    appendAuditEvent("RECONCILE_PERM", meta.path, "RESTORED");
-                }
-                if (ownerMismatch && chown(meta.path.c_str(), meta.uid, meta.gid) == 0) {
-                    ownershipRollbacks_++;
-                    appendAuditEvent("RECONCILE_OWNER", meta.path, "RESTORED");
-                }
+                restoreMetadataFd(meta.path, meta, ownerMismatch, permMismatch);
             } else {
                 appendAuditEvent("RECONCILE_META", meta.path, "DETECTED_ONLY");
             }
@@ -280,7 +376,7 @@ void RollbackEngine::reconcileAll() {
 }
 
 bool RollbackEngine::autoHeal(const std::string& filepath, uint32_t inotifyMask) {
-    std::string normPath = Vault::normalizePath(filepath);
+    std::string normPath = Vault::normalizeNoFollow(filepath);
     if (vault_.isInsideVault(normPath)) {
         return true;
     }
@@ -301,11 +397,25 @@ bool RollbackEngine::autoHeal(const std::string& filepath, uint32_t inotifyMask)
         return true;
     }
 
+    // Newly created or moved-in directory: scan contents for untracked files
+    if ((inotifyMask & IN_ISDIR) && (inotifyMask & (IN_CREATE | IN_MOVED_TO))) {
+        scanDirectoryForUntracked(normPath);
+        return true;
+    }
+
     FileMetadata baseline;
     if (!vault_.getBaseline(normPath, baseline)) {
-        // Alert on newly created / dropped files in monitored directories
-        if (!(inotifyMask & IN_ISDIR) && (inotifyMask & (IN_CREATE | IN_CLOSE_WRITE | IN_MOVED_TO))) {
-            if (fs::exists(normPath)) {
+        // Alert on newly created/written/moved-in files (avoid double-alerting on CREATE+CLOSE_WRITE)
+        if (!(inotifyMask & IN_ISDIR)) {
+            bool isFinalWriteOrMove = (inotifyMask & (IN_CLOSE_WRITE | IN_MOVED_TO)) != 0;
+            bool isSpecialCreate = false;
+            if (!isFinalWriteOrMove && (inotifyMask & IN_CREATE)) {
+                struct stat st;
+                if (lstat(normPath.c_str(), &st) == 0 && !S_ISREG(st.st_mode)) {
+                    isSpecialCreate = true; // Symlink or FIFO created
+                }
+            }
+            if (isFinalWriteOrMove || isSpecialCreate) {
                 untrackedAlerts_++;
                 Logger::warn("UNTRACKED FILE DETECTED (not in baseline): " + normPath);
                 appendAuditEvent("UNTRACKED_FILE", normPath, "ALERTED");
@@ -329,11 +439,10 @@ bool RollbackEngine::autoHeal(const std::string& filepath, uint32_t inotifyMask)
         return false;
     }
 
-    if (inotifyMask & (IN_CLOSE_WRITE | IN_ATTRIB | IN_MOVED_TO)) {
+    if (inotifyMask & (IN_CREATE | IN_CLOSE_WRITE | IN_ATTRIB | IN_MOVED_TO)) {
         bool hashMismatch = false, permMismatch = false, ownerMismatch = false;
         vault_.verifyIntegrity(normPath, hashMismatch, permMismatch, ownerMismatch);
 
-        // Verification-based echo check: if live file already matches baseline, skip cleanly!
         if (!hashMismatch && !permMismatch && !ownerMismatch) {
             return true;
         }
@@ -358,33 +467,7 @@ bool RollbackEngine::autoHeal(const std::string& filepath, uint32_t inotifyMask)
                 appendAuditEvent("META_TAMPER", normPath, "DETECTED_ONLY");
                 return true;
             }
-            bool ok = true;
-            // Restore ownership FIRST, then permissions SECOND (so SUID/SGID isn't cleared)
-            if (ownerMismatch) {
-                Logger::warn("OWNERSHIP TAMPER DETECTED: Restoring uid/gid for " + normPath);
-                if (chown(normPath.c_str(), baseline.uid, baseline.gid) != 0) {
-                    Logger::warn("Could not reset chown on " + normPath + " (requires root)");
-                    ok = false;
-                } else {
-                    ownershipRollbacks_++;
-                    appendAuditEvent("OWNER_TAMPER", normPath, "RESTORED");
-                }
-            }
-            if (permMismatch) {
-                Logger::warn("PERMISSION TAMPER DETECTED: Restoring permissions for " + normPath);
-                if (chmod(normPath.c_str(), baseline.permissions) != 0) {
-                    Logger::warn("Could not reset chmod on " + normPath);
-                    ok = false;
-                } else {
-                    permissionRollbacks_++;
-                    appendAuditEvent("PERM_TAMPER", normPath, "RESTORED");
-                }
-            }
-            if (!ok) {
-                failedRollbacks_++;
-                appendAuditEvent("META_TAMPER", normPath, "RESTORE_FAILED");
-            }
-            return ok;
+            return restoreMetadataFd(normPath, baseline, ownerMismatch, permMismatch);
         }
     }
 

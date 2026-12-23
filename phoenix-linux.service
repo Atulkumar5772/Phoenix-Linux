@@ -15,17 +15,15 @@ RestartSec=3s
 KillSignal=SIGTERM
 TimeoutStopSec=10s
 
-# Systemd Sandboxing & Privilege Hardening
-ProtectSystem=strict
-ProtectHome=read-only
-PrivateTmp=yes
+# Systemd Sandboxing (add monitored paths to ReadWritePaths if using ProtectSystem=strict)
+ProtectSystem=full
+PrivateTmp=no
 MemoryDenyWriteExecute=yes
 NoNewPrivileges=yes
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
 RestrictAddressFamilies=AF_UNIX
 CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE
-ReadWritePaths=/var/lib/phoenix-linux /tmp
 
 [Install]
 WantedBy=multi-user.target

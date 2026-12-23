@@ -12,7 +12,29 @@
 
 namespace fs = std::filesystem;
 
-std::string Vault::normalizePath(const std::string& path) {
+namespace {
+bool isValidHexSha256(const std::string& s) {
+    if (s.size() != 64) return false;
+    for (unsigned char c : s) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void fsyncParentDir(const fs::path& filePath) {
+    fs::path parent = filePath.parent_path();
+    if (parent.empty()) return;
+    int dirFd = open(parent.c_str(), O_RDONLY | O_DIRECTORY);
+    if (dirFd >= 0) {
+        fsync(dirFd);
+        close(dirFd);
+    }
+}
+} // namespace
+
+std::string Vault::normalizeDir(const std::string& path) {
     if (path.empty()) return "";
     std::error_code ec;
     fs::path abs = fs::absolute(fs::path(path), ec);
@@ -20,10 +42,30 @@ std::string Vault::normalizePath(const std::string& path) {
         return fs::path(path).lexically_normal().string();
     }
     fs::path canon = fs::weakly_canonical(abs, ec);
-    if (ec) {
-        return abs.lexically_normal().string();
+    std::string res = (ec ? abs : canon).lexically_normal().string();
+    while (res.size() > 1 && res.back() == '/') {
+        res.pop_back();
     }
-    return canon.lexically_normal().string();
+    return res;
+}
+
+std::string Vault::normalizeNoFollow(const std::string& path) {
+    if (path.empty()) return "";
+    fs::path p(path);
+    fs::path fname = p.filename();
+    if (fname.empty() || fname == ".") {
+        return normalizeDir(path);
+    }
+    std::string parentNorm = p.has_parent_path() ? normalizeDir(p.parent_path().string()) : normalizeDir(".");
+    return (fs::path(parentNorm) / fname).lexically_normal().string();
+}
+
+bool Vault::isPathUnder(const std::string& child, const std::string& parent) {
+    if (child.empty() || parent.empty()) return false;
+    if (child == parent) return true;
+    std::string prefix = parent;
+    if (prefix.back() != '/') prefix += '/';
+    return child.rfind(prefix, 0) == 0;
 }
 
 Vault::Vault(const std::string& vaultStorageDir) : vaultDir_(vaultStorageDir) {
@@ -32,15 +74,16 @@ Vault::Vault(const std::string& vaultStorageDir) : vaultDir_(vaultStorageDir) {
         fs::create_directories(vaultDir_, ec);
     }
     chmod(vaultDir_.c_str(), 0700);
-    vaultAbsDir_ = normalizePath(vaultDir_);
+    vaultAbsDir_ = normalizeDir(vaultDir_);
 }
 
 bool Vault::isInsideVault(const std::string& path) const {
-    std::string norm = normalizePath(path);
-    if (norm == vaultAbsDir_) return true;
-    std::string prefix = vaultAbsDir_;
-    if (!prefix.empty() && prefix.back() != '/') prefix += '/';
-    return norm.rfind(prefix, 0) == 0;
+    return isPathUnder(normalizeNoFollow(path), vaultAbsDir_);
+}
+
+bool Vault::conflictsWithVault(const std::string& monitoredDir) const {
+    std::string normMon = normalizeDir(monitoredDir);
+    return isPathUnder(normMon, vaultAbsDir_) || isPathUnder(vaultAbsDir_, normMon);
 }
 
 std::string Vault::calculateSHA256FromFd(int fd) {
@@ -81,17 +124,23 @@ std::string Vault::calculateSHA256FromFd(int fd) {
 }
 
 std::string Vault::calculateSHA256(const std::string& filepath) {
-    int fd = open(filepath.c_str(), O_RDONLY | O_NOFOLLOW);
+    int fd = open(filepath.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return "";
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return "";
+    }
     std::string digest = calculateSHA256FromFd(fd);
     close(fd);
     return digest;
 }
 
 bool Vault::captureMetadata(const std::string& filepath, FileMetadata& outMeta) {
-    int fd = open(filepath.c_str(), O_RDONLY | O_NOFOLLOW);
+    // O_NONBLOCK prevents hanging on FIFOs/device nodes; fstat verifies regular file
+    int fd = open(filepath.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) {
-        return false; // Rejects missing files and symlinks atomically
+        return false;
     }
 
     struct stat st;
@@ -100,7 +149,7 @@ bool Vault::captureMetadata(const std::string& filepath, FileMetadata& outMeta) 
         return false;
     }
 
-    outMeta.path = normalizePath(filepath);
+    outMeta.path = normalizeNoFollow(filepath);
     outMeta.permissions = st.st_mode & 07777;
     outMeta.uid = st.st_uid;
     outMeta.gid = st.st_gid;
@@ -111,7 +160,7 @@ bool Vault::captureMetadata(const std::string& filepath, FileMetadata& outMeta) 
 }
 
 std::string Vault::getVaultBackupPath(const std::string& originalPath) const {
-    std::string cleanPath = normalizePath(originalPath);
+    std::string cleanPath = normalizeNoFollow(originalPath);
     if (!cleanPath.empty() && cleanPath.front() == '/') {
         cleanPath = cleanPath.substr(1);
     }
@@ -119,7 +168,7 @@ std::string Vault::getVaultBackupPath(const std::string& originalPath) const {
 }
 
 bool Vault::createSnapshot(const std::string& sourceFile) {
-    int srcFd = open(sourceFile.c_str(), O_RDONLY | O_NOFOLLOW);
+    int srcFd = open(sourceFile.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (srcFd < 0) return false;
 
     struct stat st;
@@ -139,17 +188,18 @@ bool Vault::createSnapshot(const std::string& sourceFile) {
             Logger::critical("Failed to create vault directory " + targetDir.string() + ": " + ec.message());
             return false;
         }
-        // Harden every directory created under vaultAbsDir_ to 0700
-        for (fs::path p = targetDir; p != fs::path(vaultAbsDir_).parent_path() && !p.empty(); p = p.parent_path()) {
-            chmod(p.c_str(), 0700);
-            if (p == fs::path(vaultAbsDir_)) break;
-        }
+    }
+    // Harden all directories under vaultAbsDir_ (including pre-existing ones) to 0700
+    for (fs::path p = targetDir; !p.empty(); p = p.parent_path()) {
+        chmod(p.c_str(), 0700);
+        if (p == fs::path(vaultAbsDir_)) break;
     }
 
-    int dstFd = open(backupTarget.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    std::string tmpBackup = backupTarget + ".tmp";
+    int dstFd = open(tmpBackup.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     if (dstFd < 0) {
         close(srcFd);
-        Logger::critical("Failed to open vault snapshot " + backupTarget);
+        Logger::critical("Failed to open vault snapshot staging file " + tmpBackup);
         return false;
     }
     fchmod(dstFd, 0600);
@@ -171,16 +221,30 @@ bool Vault::createSnapshot(const std::string& sourceFile) {
     }
     if (n < 0) ok = false;
 
-    fsync(dstFd);
+    if (ok) {
+        fsync(dstFd);
+    }
     close(dstFd);
     close(srcFd);
-    return ok;
+
+    if (!ok) {
+        unlink(tmpBackup.c_str());
+        return false;
+    }
+
+    if (rename(tmpBackup.c_str(), backupTarget.c_str()) != 0) {
+        unlink(tmpBackup.c_str());
+        return false;
+    }
+    fsyncParentDir(backupTarget);
+    return true;
 }
 
 bool Vault::saveBaselineDb() const {
     std::string dbPath = (fs::path(vaultAbsDir_) / ".baseline.db").string();
     std::string tmpPath = dbPath + ".tmp";
     std::string sigPath = (fs::path(vaultAbsDir_) / ".baseline.sha256").string();
+    std::string tmpSigPath = sigPath + ".tmp";
 
     int fd = open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     if (fd < 0) return false;
@@ -210,43 +274,59 @@ bool Vault::saveBaselineDb() const {
         unlink(tmpPath.c_str());
         return false;
     }
+    fsyncParentDir(dbPath);
 
     std::string dbHash = calculateSHA256(dbPath);
     if (dbHash.empty()) return false;
 
-    int sigFd = open(sigPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    int sigFd = open(tmpSigPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     if (sigFd < 0) return false;
     fchmod(sigFd, 0600);
     std::string sigLine = dbHash + "\n";
     ssize_t sw = write(sigFd, sigLine.data(), sigLine.size());
     fsync(sigFd);
     close(sigFd);
-    return sw == static_cast<ssize_t>(sigLine.size());
+    if (sw != static_cast<ssize_t>(sigLine.size())) {
+        unlink(tmpSigPath.c_str());
+        return false;
+    }
+    if (rename(tmpSigPath.c_str(), sigPath.c_str()) != 0) {
+        unlink(tmpSigPath.c_str());
+        return false;
+    }
+    fsyncParentDir(sigPath);
+    return true;
 }
 
-bool Vault::loadBaselineDb() {
+BaselineLoadStatus Vault::loadBaselineDb() {
     std::string dbPath = (fs::path(vaultAbsDir_) / ".baseline.db").string();
     std::string sigPath = (fs::path(vaultAbsDir_) / ".baseline.sha256").string();
 
-    if (!fs::exists(dbPath)) {
-        return false; // First run
+    if (!fs::exists(dbPath) && !fs::exists(sigPath)) {
+        return BaselineLoadStatus::NOT_FOUND;
+    }
+    if (!fs::exists(dbPath) || !fs::exists(sigPath)) {
+        Logger::critical("BASELINE DB TAMPER DETECTED: Missing .baseline.db or .baseline.sha256!");
+        return BaselineLoadStatus::CORRUPTED;
     }
 
     std::ifstream sigIn(sigPath);
     std::string expectedHash;
-    if (!sigIn.is_open() || !std::getline(sigIn, expectedHash)) {
-        Logger::critical("Baseline signature missing or unreadable! Refusing untrusted baseline.");
-        return false;
+    if (!sigIn.is_open() || !std::getline(sigIn, expectedHash) || !isValidHexSha256(expectedHash)) {
+        Logger::critical("BASELINE DB TAMPER DETECTED: Signature file unreadable or malformed!");
+        return BaselineLoadStatus::CORRUPTED;
     }
 
     std::string actualHash = calculateSHA256(dbPath);
     if (actualHash.empty() || actualHash != expectedHash) {
         Logger::critical("BASELINE DB TAMPER DETECTED: .baseline.db checksum mismatch!");
-        return false;
+        return BaselineLoadStatus::CORRUPTED;
     }
 
     std::ifstream dbIn(dbPath);
-    if (!dbIn.is_open()) return false;
+    if (!dbIn.is_open()) {
+        return BaselineLoadStatus::CORRUPTED;
+    }
 
     std::unordered_map<std::string, FileMetadata> loaded;
     std::string line;
@@ -255,52 +335,84 @@ bool Vault::loadBaselineDb() {
         std::istringstream iss(line);
         FileMetadata meta;
         std::string permOct;
-        if (std::getline(iss, meta.path, '\t') &&
-            std::getline(iss, meta.sha256, '\t') &&
-            std::getline(iss, permOct, '\t') &&
-            (iss >> meta.uid) &&
-            (iss.ignore(1) && (iss >> meta.gid))) {
-            meta.permissions = static_cast<mode_t>(std::stoul(permOct, nullptr, 8));
-            loaded[meta.path] = meta;
+        if (!std::getline(iss, meta.path, '\t') ||
+            !std::getline(iss, meta.sha256, '\t') ||
+            !std::getline(iss, permOct, '\t') ||
+            !(iss >> meta.uid) ||
+            !(iss.ignore(1) && (iss >> meta.gid))) {
+            Logger::critical("BASELINE DB CORRUPTED: Malformed record line.");
+            return BaselineLoadStatus::CORRUPTED;
         }
+        if (meta.path.empty() || meta.path.front() != '/' || !isValidHexSha256(meta.sha256)) {
+            Logger::critical("BASELINE DB CORRUPTED: Invalid path or hash format.");
+            return BaselineLoadStatus::CORRUPTED;
+        }
+        try {
+            meta.permissions = static_cast<mode_t>(std::stoul(permOct, nullptr, 8));
+        } catch (...) {
+            Logger::critical("BASELINE DB CORRUPTED: Invalid octal permission field.");
+            return BaselineLoadStatus::CORRUPTED;
+        }
+        loaded[meta.path] = meta;
     }
 
     baselineDatabase_ = std::move(loaded);
     Logger::info("Loaded persisted baseline DB (" + std::to_string(baselineDatabase_.size()) + " entries verified).");
-    return true;
+    return BaselineLoadStatus::OK;
 }
 
-bool Vault::initializeBaseline(const std::string& targetDir) {
-    std::string normTarget = normalizePath(targetDir);
+void Vault::clearBaseline() {
+    baselineDatabase_.clear();
+}
+
+bool Vault::initializeBaseline(const std::string& targetDir, bool allowNewFiles) {
+    std::string normTarget = normalizeDir(targetDir);
     if (!fs::exists(normTarget) || !fs::is_directory(normTarget)) {
         Logger::critical("Target directory does not exist: " + targetDir);
         return false;
     }
-    if (isInsideVault(normTarget)) {
-        Logger::critical("Vault directory cannot be inside monitored directory: " + normTarget);
+    if (conflictsWithVault(normTarget)) {
+        Logger::critical("Vault directory (" + vaultAbsDir_ + ") cannot overlap with monitored directory: " + normTarget);
         return false;
     }
 
-    Logger::info("Creating/Reconciling Security Baseline & Snapshots for: " + normTarget);
+    Logger::info("Scanning Security Baseline for: " + normTarget);
     size_t added = 0;
 
     try {
         for (const auto& entry : fs::recursive_directory_iterator(
                  normTarget, fs::directory_options::skip_permission_denied)) {
-            std::string entryPath = normalizePath(entry.path().string());
+            std::string entryPath = normalizeNoFollow(entry.path().string());
             if (isInsideVault(entryPath)) continue;
 
-            if (entry.is_regular_file() && !entry.is_symlink()) {
+            if (entry.is_symlink()) {
+                if (baselineDatabase_.find(entryPath) == baselineDatabase_.end() && !allowNewFiles) {
+                    Logger::warn("UNTRACKED SYMLINK DETECTED (offline drop): " + entryPath);
+                }
+                continue;
+            }
+
+            if (entry.is_regular_file()) {
                 if (baselineDatabase_.find(entryPath) != baselineDatabase_.end()) {
-                    // Already persisted from previous run — keep trusted baseline!
+                    continue; // Already trusted in baseline
+                }
+                if (!allowNewFiles) {
+                    Logger::warn("UNTRACKED FILE DETECTED (offline drop, NOT added to baseline): " + entryPath);
                     continue;
                 }
                 FileMetadata meta;
                 if (captureMetadata(entryPath, meta)) {
+                    if (!createSnapshot(entryPath)) {
+                        Logger::critical("Failed to snapshot " + entryPath + "; aborting baseline registration.");
+                        return false;
+                    }
                     baselineDatabase_[entryPath] = meta;
-                    createSnapshot(entryPath);
                     added++;
                     Logger::info("  [Baseline Recorded] " + entryPath + " | Hash: " + meta.sha256.substr(0, 8) + "...");
+                }
+            } else if (!entry.is_directory()) {
+                if (baselineDatabase_.find(entryPath) == baselineDatabase_.end() && !allowNewFiles) {
+                    Logger::warn("UNTRACKED SPECIAL FILE DETECTED (offline drop): " + entryPath);
                 }
             }
         }
@@ -309,8 +421,11 @@ bool Vault::initializeBaseline(const std::string& targetDir) {
         return false;
     }
 
-    if (added > 0 || !fs::exists((fs::path(vaultAbsDir_) / ".baseline.db"))) {
-        saveBaselineDb();
+    if (allowNewFiles) {
+        if (!saveBaselineDb()) {
+            Logger::critical("Failed to persist baseline database to disk!");
+            return false;
+        }
     }
     Logger::success("Baseline ready (" + std::to_string(baselineDatabase_.size()) + " protected files, " + std::to_string(added) + " newly registered).");
     return true;
@@ -334,7 +449,7 @@ bool Vault::verifyIntegrity(const std::string& filepath,
     outPermMismatch = false;
     outOwnerMismatch = false;
 
-    std::string normPath = normalizePath(filepath);
+    std::string normPath = normalizeNoFollow(filepath);
     auto it = baselineDatabase_.find(normPath);
     if (it == baselineDatabase_.end()) {
         return false;
@@ -342,6 +457,7 @@ bool Vault::verifyIntegrity(const std::string& filepath,
 
     FileMetadata currentMeta;
     if (!captureMetadata(normPath, currentMeta)) {
+        // File missing, replaced with symlink, or replaced with FIFO/special file
         outHashMismatch = true;
         return true;
     }
@@ -360,7 +476,7 @@ bool Vault::verifyIntegrity(const std::string& filepath,
 }
 
 bool Vault::getBaseline(const std::string& filepath, FileMetadata& outMeta) const {
-    std::string normPath = normalizePath(filepath);
+    std::string normPath = normalizeNoFollow(filepath);
     auto it = baselineDatabase_.find(normPath);
     if (it != baselineDatabase_.end()) {
         outMeta = it->second;
@@ -371,12 +487,9 @@ bool Vault::getBaseline(const std::string& filepath, FileMetadata& outMeta) cons
 
 std::vector<FileMetadata> Vault::getBaselinesUnderDir(const std::string& dirPath) const {
     std::vector<FileMetadata> result;
-    std::string normDir = normalizePath(dirPath);
-    std::string prefix = normDir;
-    if (!prefix.empty() && prefix.back() != '/') prefix += '/';
-
+    std::string normDir = normalizeDir(dirPath);
     for (const auto& [path, meta] : baselineDatabase_) {
-        if (path == normDir || path.rfind(prefix, 0) == 0) {
+        if (isPathUnder(path, normDir)) {
             result.push_back(meta);
         }
     }

@@ -46,7 +46,7 @@ void Watcher::stopWatching() {
 }
 
 bool Watcher::addWatch(const std::string& directoryPath, bool recursive) {
-    std::string normDir = Vault::normalizePath(directoryPath);
+    std::string normDir = Vault::normalizeDir(directoryPath);
     std::error_code ec;
     if (inotifyFd_ < 0 || !fs::exists(normDir, ec) || !fs::is_directory(normDir, ec)) {
         return false;
@@ -56,7 +56,7 @@ bool Watcher::addWatch(const std::string& directoryPath, bool recursive) {
                     IN_CREATE | IN_DELETE_SELF | IN_MOVE_SELF;
 
     auto attachWatch = [this, mask](const std::string& rawPath) -> bool {
-        std::string path = Vault::normalizePath(rawPath);
+        std::string path = Vault::normalizeDir(rawPath);
         if (pathDescriptors_.find(path) != pathDescriptors_.end()) {
             return true;
         }
@@ -135,7 +135,7 @@ void Watcher::processEvents(char* buffer, ssize_t numBytes) {
                 std::string name(event->name);
                 // Ignore our own atomic staging temp files
                 if (name.find(".phoenix_tmp.") == std::string::npos) {
-                    std::string fullPath = Vault::normalizePath((fs::path(dirPath) / name).string());
+                    std::string fullPath = Vault::normalizeNoFollow((fs::path(dirPath) / name).string());
 
                     if ((event->mask & IN_ISDIR) && (event->mask & (IN_CREATE | IN_MOVED_TO))) {
                         addWatch(fullPath, true);

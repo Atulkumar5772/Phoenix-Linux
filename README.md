@@ -8,45 +8,15 @@
   <img src="https://img.shields.io/badge/Platform-Red_Hat_Enterprise_Linux-EE0000?style=for-the-badge&logo=redhat&logoColor=white" />
   <img src="https://img.shields.io/badge/Kernel_Subsystem-sys%2Finotify.h-FCC624?style=for-the-badge&logo=linux&logoColor=black" />
   <img src="https://img.shields.io/badge/Cryptography-OpenSSL_SHA--256-38BDF8?style=for-the-badge&logo=openssl&logoColor=white" />
+  <img src="https://img.shields.io/badge/Tests-13_Security_Cases-10B981?style=for-the-badge" />
   <img src="https://img.shields.io/badge/Service-systemd_daemon-success?style=for-the-badge&logo=systemd&logoColor=white" />
-  <img src="https://img.shields.io/badge/License-All_Rights_Reserved-red?style=for-the-badge" />
 </p>
 
 <p align="center">
-  <b>Phoenix-Linux</b> is an enterprise-grade, real-time autonomous security daemon engineered in <b>Modern C++ (C++17)</b>. Just like the mythical Phoenix that resurrects from the ashes, <b>Phoenix-Linux</b> interfaces directly with the <b>Linux Kernel <code>inotify</code> subsystem</b> to detect unauthorized file tampering, malicious deletions, and privilege alterations at microsecond latency, instantaneously resurrecting compromised files back to authentic ground truth via cryptographic SHA-256 baseline vaulting.
+  <b>Phoenix-Linux (v2.0.0)</b> is a real-time File Integrity Monitoring (FIM) and autonomous self-healing daemon engineered in <b>Modern C++ (C++17)</b>. Interfacing directly with the <b>Linux Kernel <code>inotify</code> subsystem</b> and <code>poll()</code>, it detects unauthorized file modifications, deletions, moves (<code>mv</code>), symlink swaps, and permission/ownership tampering, restoring verified ground truth from an integrity-checked SHA-256 snapshot vault.
 </p>
 
 </div>
-
----
-
-## ⚡ Terminal Live Execution Preview
-
-```
-===================================================================================
-   ____  _                      _         _     _                  
-  |  _ \| |__   ___   ___ _ __ (_)_  __  | |   (_)_ __  _   ___  __
-  | |_) | '_ \ / _ \ / _ \ '_ \| \ \/ /  | |   | | '_ \| | | \ \/ /
-  |  __/| | | | (_) |  __/ | | | |>  <   | |___| | | | | |_| |>  < 
-  |_|   |_| |_|\___/ \___|_| |_|_/_/\_\  |_____|_|_| |_|\__,_/_/\_\
- [ Phoenix-Linux: Kernel inotify Integrity & Self-Healing Daemon v1.0.0 ]
-===================================================================================
-[18:30:10] [INFO]     Initializing Phoenix-Linux Security Daemon...
-[18:30:10] [INFO]     Loading configuration from: config/phoenix.conf
-[18:30:10] [INFO]     Target directory to protect: /tmp/test_protected
-[18:30:10] [SUCCESS]  Generating SHA-256 Cryptographic Baseline snapshot in .vault/
-[18:30:10] [SUCCESS]  Attached Linux Kernel inotify watcher [FD: 4, Watch Descriptor: 1]
-[18:30:10] [SUCCESS]  Kernel inotify event loop active. Listening for real-time tampering...
------------------------------------------------------------------------------------
-[18:30:25] [CRITICAL] 🚨 Kernel Event [IN_MODIFY] on: /tmp/test_protected/secret.txt
-[18:30:25] [CRITICAL] 🚨 SHA-256 HASH MISMATCH DETECTED!
-                      Baseline : ef180f7b9c24e650cfa35a2...
-                      Current  : 5405a5102d847119e7b23c9...
-[18:30:25] [RESTORE]  🔥 PHOENIX RESURRECTION COMPLETE: Restored authentic bytes!
-[18:30:25] [SUCCESS]  ✅ Original permissions and cryptographic integrity restored in < 1.2 ms!
-[18:30:31] [CRITICAL] 🚨 Kernel Event [IN_DELETE] on: /tmp/test_protected/config.sys
-[18:30:31] [RESTORE]  🔥 PHOENIX RESURRECTION: Re-created deleted file from secure vault!
-```
 
 ---
 
@@ -66,99 +36,103 @@
 
 ---
 
-## 🌟 Core Engineering Capabilities
-
-<div align="center">
+## 🌟 Core Engineering Capabilities (v2.0.0)
 
 | Capability | Technical Implementation | Benefit |
 | :--- | :--- | :--- |
-| **Zero-Polling Watcher** | Direct Linux Kernel `inotify` API | Zero CPU spinning (`0.0%` idle CPU); purely event-driven architecture |
-| **Cryptographic Auditing** | OpenSSL EVP SHA-256 engine | Detects single-bit unauthorized content tampering instantly |
-| **Deep Metadata Tracking** | POSIX `stat()` tracking (`mode_t`, `uid`, `gid`) | Identifies permission tampering (`chmod 777`) and ownership changes |
-| **Autonomous Self-Healing** | Atomic file restoration engine | Resurrects modified or deleted files within `< 1.2 ms` |
-| **Infinite-Loop Suppression** | Thread-safe mutex suppress table | Breaks recurring kernel event loops when daemon writes back files |
-| **Graceful POSIX Shutdown** | `SIGINT` (Ctrl+C) and `SIGTERM` atomic handlers | Prevents memory leaks and safely releases kernel file descriptors |
-| **Live Attack Telemetry** | Thread-safe attack counters & audit logs | Exports real-time attack metrics to `phoenix-audit.log` |
-| **Enterprise Daemonization** | Production `systemd` service unit | 24x7 background persistence (`systemctl start phoenix-linux`) |
-
-</div>
+| **Event-Driven Kernel Watcher** | `inotify_init1(IN_NONBLOCK \| IN_CLOEXEC)` + `poll(200ms)` | No polling loops; low idle overhead and immediate `SIGINT`/`SIGTERM` wake via `sigaction` |
+| **Zero-TOCTOU Cryptographic Auditing** | Single-`fd` `open(O_RDONLY \| O_NOFOLLOW \| O_NONBLOCK)` + `fstat()` + OpenSSL `EVP_sha256()` | Detects content tampering, rejects symlinks, and never hangs on FIFOs/special files |
+| **Persistent Fail-Closed Baseline** | Disk-persisted `.baseline.db` + `.baseline.sha256` (`0600`) | Survives restarts, reconciles offline tampering on boot, and fails closed if DB is corrupted |
+| **Verification-Based Loop Prevention** | Live baseline comparison instead of blind time-window suppression | Prevents self-restore loops without ever dropping rapid back-to-back attacker edits |
+| **Vault Backup Verification** | Pre-restore SHA-256 check (`verifyBackupIntegrity`) + `0700`/`0600` vault isolation | Refuses to restore poisoned vault snapshots (`VAULT TAMPER DETECTED`) |
+| **Atomic Self-Healing** | `O_CREAT \| O_EXCL \| O_NOFOLLOW` random staging file → `fchown` → `fchmod` → `fsync` → `rename` | Preserves SUID/SGID bits (`07777`), prevents symlink/TOCTOU races, and restores deleted subdirs |
+| **Real-Time Structured Audit Log** | Immediate `0600` append-only log (`phoenix-audit.log`) + shutdown summary | Records ISO-8601 UTC events in real time (not just on shutdown) |
+| **Overflow & Move Defense** | `IN_MOVED_FROM` / `IN_DELETE_SELF` resurrection + `IN_Q_OVERFLOW` full reconciliation | Blocks `mv` bypasses, `rm -rf` subdir removal, and alerts on untracked/moved-in files |
 
 ---
 
-## 🛠️ Technology Stack & Dependencies
+## 🛠️ Prerequisites & Build Instructions
 
+### 1. Install Build Dependencies
+- **RHEL / Fedora:**
+  ```bash
+  sudo dnf install -y gcc-c++ make openssl-devel pkgconf-pkg-config
+  ```
+- **Ubuntu / Debian / WSL 2:**
+  ```bash
+  sudo apt-get update && sudo apt-get install -y g++ make libssl-dev pkg-config
+  ```
+
+### 2. Build & Run Automated Security Test Suite (13 Tests)
+```bash
+make clean && make
+make test
 ```
-Languages & Standards : Modern C++ (C++17 Standard), POSIX.1-2008
-Kernel Subsystems     : Linux Kernel inotify (sys/inotify.h)
-Cryptography          : OpenSSL (libcrypto / EVP Message Digest SHA-256)
-Operating System      : Red Hat Enterprise Linux (RHEL 9) / Fedora / Ubuntu / WSL 2
-Build Tools           : GNU Make, GCC / G++ (v11+)
-Service Manager       : systemd (Linux System and Service Manager)
-```
+The test suite (`tests/test_tamper.sh`) verifies: content overwrite, immediate `chmod 777`, `rm` deletion, `mv` rename bypass, symlink-swap (`/etc/passwd` & baseline targets), `rm -rf` subdirectory resurrection, untracked file alerts, moved-in directory scanning, offline tamper reconciliation, offline drop rejection, FIFO non-blocking recovery, vault tamper refusal, and fail-closed baseline corruption handling.
 
 ---
 
-## 💻 CLI Options & Usage
+## 💻 CLI Options & Configuration
 
 ```bash
-# Display interactive help manual and banner
-$ ./bin/phoenix-linux --help
+# Show help and CLI flags
+./bin/phoenix-linux --help
 
-# Run using default centralized configuration (config/phoenix.conf)
-$ ./bin/phoenix-linux
+# Run with default configuration (config/phoenix.conf)
+./bin/phoenix-linux
 
-# Monitor a specific sensitive system directory directly
-$ ./bin/phoenix-linux --dir /tmp/test_protected
+# Monitor a specific directory directly
+./bin/phoenix-linux --dir /tmp/test_protected
 
-# Run with custom configuration file
-$ ./bin/phoenix-linux --config config/phoenix.conf
+# Run with custom config file
+./bin/phoenix-linux --config /etc/phoenix-linux/phoenix.conf
 
-# Print version and build specifications
-$ ./bin/phoenix-linux --version
+# Rebuild trusted baseline DB from current disk state
+./bin/phoenix-linux --config /etc/phoenix-linux/phoenix.conf --rebaseline
 ```
 
-### ⚙️ Command Line Flags:
-* `-c, --config <file>` : Specify custom configuration file path (default: `config/phoenix.conf`).
-* `-d, --dir <path>`    : Specify target directory path to protect and monitor directly.
-* `-h, --help`          : Display interactive CLI manual and Cyberpunk ASCII banner.
-* `-v, --version`       : Display version and kernel subsystem information.
+### Configuration (`config/phoenix.conf`)
+```ini
+[general]
+vault_dir = /var/lib/phoenix-linux/vault
+auto_rollback = true
 
----
+[directories]
+/tmp/test_protected
+```
+- `vault_dir`: Path for `.baseline.db` and `snapshots/` (must not overlap with any monitored directory).
+- `auto_rollback`: `true` enables automatic self-healing; `false` runs in detection + audit-only mode.
 
-## 📊 Security Audit & Attack Telemetry
-
-Upon graceful shutdown (`Ctrl+C` / `SIGTERM`), Phoenix-Linux renders a structured Incident Summary:
-
-```text
-=============================================================
-          🔥  PHOENIX-LINUX SECURITY AUDIT REPORT            
-=============================================================
-  • Total Kernel Events Processed   : 5
-  • Content Tampering Blocked       : 3
-  • Permission Tampering Reverted   : 1
-  • Malicious Deletions Resurrected : 1
-  -----------------------------------------------------------
-  • Total Attacks Neutralized       : 5
-  • Defense Success Rate            : 100.0%
-=============================================================
+### Systemd Deployment
+```bash
+sudo make install
+sudo systemctl daemon-reload
+sudo systemctl enable --now phoenix-linux
 ```
 
-All incident records are permanently committed to `phoenix-audit.log` for post-incident digital forensics.
+---
+
+## 🛡️ Threat Model & Known Limitations
+
+### What Phoenix-Linux Protects Against
+- Unauthorized file modifications, `chmod`/`chown` tampering, `rm` deletions, `mv` moves, `rm -rf` subdirectory deletions, symlink swaps, FIFO DoS probes, and offline tampering while the daemon is stopped.
+
+### Honest Limitations
+- **Local Root / Vault Access:** `.baseline.sha256` is an integrity checksum co-located in `vault_dir`; an attacker with root access who modifies *both* `.baseline.db` and `.baseline.sha256` (or `snapshots/`) simultaneously can bypass offline verification unless the vault is stored on separate read-only/root-protected storage or signed with an external HSM/key.
+- **Hardlinks:** Modifying a monitored file via a hardlink created outside the monitored directory does not emit an `inotify` event on the watched directory; periodic `reconcileAll()` or `mount` boundaries are required to catch external hardlink writes.
+- **Linux Kernel Only:** Relies on `<sys/inotify.h>` and POSIX file descriptors (`O_NOFOLLOW`, `fchown`, `fchmod`), targeting RHEL / Fedora / Ubuntu / WSL 2.
 
 ---
 
-## 🔒 Confidentiality & Intellectual Property Notice
-
-> [!WARNING]
-> **Enterprise Internship & Academic Development Project • All Rights Reserved**  
-> The core algorithmic implementations, inotify event loop dispatcher, infinite-loop suppression locks, and autonomous self-healing architecture are the intellectual property of **Atul Kumar**. 
-> 
-> Unauthorized reproduction, cloning, or distribution of this software or its internal architecture is strictly prohibited under applicable copyright laws.
-> 
-> *Authorized demonstration and full codebase inspection are available for recruiters, Red Hat evaluators, and faculty upon formal request.*
-
----
+## 👨‍💻 Author
 
 <div align="center">
-  <sub>Developed & Engineered with ❤️ by <b>Atul Kumar</b> • Red Hat Intern</sub>
+
+### Atul Kumar
+**Computer Science Student @ PIET Jaipur (2024–2028) • Red Hat Intern • Salesforce Developer**
+
+[![GitHub](https://img.shields.io/badge/GitHub-181717?style=for-the-badge&logo=github&logoColor=white)](https://github.com/Atulkumar5772)
+&nbsp;
+[![LinkedIn](https://img.shields.io/badge/LinkedIn-0A66C2?style=for-the-badge&logo=linkedin&logoColor=white)](https://www.linkedin.com/in/atul-kumar-454b34380/)
+
 </div>

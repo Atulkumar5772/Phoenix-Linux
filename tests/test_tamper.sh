@@ -10,6 +10,7 @@ fi
 TMP_ROOT="$(mktemp -d /tmp/phoenix_test.XXXXXX)"
 PROTECTED_DIR="$TMP_ROOT/protected"
 SUB_DIR="$PROTECTED_DIR/sub"
+OUTSIDE_DIR="$TMP_ROOT/outside_import"
 VAULT_DIR="$TMP_ROOT/vault"
 CONF_FILE="$TMP_ROOT/phoenix.conf"
 LOG_FILE="$TMP_ROOT/daemon.log"
@@ -44,7 +45,7 @@ start_daemon() {
   exit 1
 }
 
-mkdir -p "$SUB_DIR"
+mkdir -p "$SUB_DIR" "$OUTSIDE_DIR"
 cat > "$CONF_FILE" <<EOF
 [general]
 vault_dir = $VAULT_DIR
@@ -88,7 +89,7 @@ assert_restored() {
   exit 1
 }
 
-echo "[TEST] Running Phoenix-Linux Security & Self-Healing Test Suite..."
+echo "[TEST] Running Phoenix-Linux Security & Self-Healing Test Suite (13 Tests)..."
 
 # Test 1: Content Tampering
 echo "HACKED_CONTENT" > "$TARGET_FILE"
@@ -106,43 +107,88 @@ assert_restored "Test 3: Malicious Deletion Resurrection" "$TARGET_FILE" "$ORIG_
 mv "$TARGET_FILE" "$TMP_ROOT/stolen.conf"
 assert_restored "Test 4: Move/Rename Bypass Defense (IN_MOVED_FROM)" "$TARGET_FILE" "$ORIG_HASH" "640"
 
-# Test 5: Symlink-Swap Attack
+# Test 5: Symlink-Swap Attack to External Target (/etc/passwd)
+rm -f "$TARGET_FILE"
 ln -sf /etc/passwd "$TARGET_FILE"
-assert_restored "Test 5: Symlink-Swap Defense (O_NOFOLLOW)" "$TARGET_FILE" "$ORIG_HASH" "640"
+assert_restored "Test 5: Symlink-Swap Defense (/etc/passwd)" "$TARGET_FILE" "$ORIG_HASH" "640"
 
-# Test 6: Subdirectory rm -rf Resurrection
+# Test 6: Symlink-Swap Attack to Another Baseline File (nested.conf)
+rm -f "$TARGET_FILE"
+ln -sf "$NESTED_FILE" "$TARGET_FILE"
+assert_restored "Test 6: Symlink-Swap Defense (another baseline file)" "$TARGET_FILE" "$ORIG_HASH" "640"
+
+# Test 7: Subdirectory rm -rf Resurrection
 rm -rf "$SUB_DIR"
-assert_restored "Test 6: Subdirectory rm -rf Resurrection" "$NESTED_FILE" "$NESTED_HASH" "600"
+assert_restored "Test 7: Subdirectory rm -rf Resurrection" "$NESTED_FILE" "$NESTED_HASH" "600"
 
-# Test 7: Untracked File Creation Alert
+# Test 8: Untracked New File Creation Alert
 echo "<?php system(\$_GET['c']); ?>" > "$PROTECTED_DIR/webshell.php"
 sleep 0.2
 if grep -q "UNTRACKED FILE DETECTED" "$LOG_FILE"; then
-  echo "[PASS] Test 7: Untracked New File Detection Alert"
+  echo "[PASS] Test 8: Untracked New File Detection Alert"
 else
-  echo "[FAIL] Test 7: Missing UNTRACKED FILE DETECTED log"
+  echo "[FAIL] Test 8: Missing UNTRACKED FILE DETECTED log"
   cat "$LOG_FILE"
   exit 1
 fi
 
-# Test 8: Persistent Baseline Across Daemon Restart (Tamper While Stopped)
+# Test 9: Moved-in Directory Recursive Untracked Scan
+echo "evil_payload" > "$OUTSIDE_DIR/evil_inside.sh"
+mv "$OUTSIDE_DIR" "$PROTECTED_DIR/imported_dir"
+sleep 0.2
+if grep -q "evil_inside.sh" "$LOG_FILE"; then
+  echo "[PASS] Test 9: Moved-in Directory Contents Scanned & Alerted"
+else
+  echo "[FAIL] Test 9: Moved-in directory contents were not scanned"
+  cat "$LOG_FILE"
+  exit 1
+fi
+
+# Test 10: Persistent Baseline Across Daemon Restart (Offline Tamper Healed)
 stop_daemon
 echo "TROJANED_WHILE_OFFLINE" > "$TARGET_FILE"
 start_daemon
-assert_restored "Test 8: Offline Tamper Healed on Restart (Persistent Baseline)" "$TARGET_FILE" "$ORIG_HASH" "640"
+assert_restored "Test 10: Offline Tamper Healed on Restart (Persistent Baseline)" "$TARGET_FILE" "$ORIG_HASH" "640"
 
-# Test 9: Vault Backup Tampering Refused
+# Test 11: Offline Untracked File Drop NOT Adopted Into Baseline
+stop_daemon
+echo "OFFLINE_WEBSHELL" > "$PROTECTED_DIR/offline_drop.sh"
+start_daemon
+if [ ! -f "$VAULT_DIR/snapshots${PROTECTED_DIR}/offline_drop.sh" ] && grep -q "NOT added to baseline" "$LOG_FILE"; then
+  echo "[PASS] Test 11: Offline Drop NOT Adopted Into Baseline"
+else
+  echo "[FAIL] Test 11: Offline drop was wrongly adopted into baseline"
+  cat "$LOG_FILE"
+  exit 1
+fi
+
+# Test 12: FIFO Special File Does NOT Hang Daemon (O_NONBLOCK + Healed)
+stop_daemon
+rm -f "$TARGET_FILE"
+mkfifo "$TARGET_FILE"
+start_daemon
+assert_restored "Test 12: FIFO Special File Non-Blocking Recovery" "$TARGET_FILE" "$ORIG_HASH" "640"
+
+# Test 13: Corrupted Baseline DB Fails Closed (Non-Zero Exit) & Vault Tamper Refused
 BACKUP_FILE="$VAULT_DIR/snapshots${TARGET_FILE}"
 chmod 0600 "$BACKUP_FILE"
 echo "POISONED_BACKUP" > "$BACKUP_FILE"
 echo "TRIGGER_HEAL" > "$TARGET_FILE"
-sleep 0.3
-if grep -q "VAULT TAMPER DETECTED" "$LOG_FILE"; then
-  echo "[PASS] Test 9: Poisoned Vault Backup Rejected (VAULT TAMPER DETECTED)"
-else
-  echo "[FAIL] Test 9: Poisoned vault backup was not detected"
+sleep 0.25
+if ! grep -q "VAULT TAMPER DETECTED" "$LOG_FILE"; then
+  echo "[FAIL] Test 13a: Poisoned vault backup was not detected"
   cat "$LOG_FILE"
   exit 1
 fi
 
-echo "[DONE] ALL 9 PHOENIX-LINUX SECURITY TESTS PASSED!"
+stop_daemon
+echo "CORRUPTED_DB" >> "$VAULT_DIR/.baseline.db"
+if "$BIN" --config "$CONF_FILE" > "$LOG_FILE" 2>&1; then
+  echo "[FAIL] Test 13b: Corrupted baseline DB should fail-closed (non-zero exit)"
+  cat "$LOG_FILE"
+  exit 1
+else
+  echo "[PASS] Test 13: Poisoned Vault Refused & Corrupted Baseline DB Fails Closed"
+fi
+
+echo "[DONE] ALL 13 PHOENIX-LINUX SECURITY TESTS PASSED!"

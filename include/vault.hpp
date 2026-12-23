@@ -15,6 +15,12 @@ struct FileMetadata {
     gid_t gid;          // Group Owner ID
 };
 
+enum class BaselineLoadStatus {
+    NOT_FOUND,
+    OK,
+    CORRUPTED
+};
+
 class Vault {
 public:
     explicit Vault(const std::string& vaultStorageDir = ".vault");
@@ -22,20 +28,22 @@ public:
     // Compute SHA-256 hash using OpenSSL EVP from an already-open fd (no TOCTOU)
     static std::string calculateSHA256FromFd(int fd);
 
-    // Compute SHA-256 hash safely using O_NOFOLLOW
+    // Compute SHA-256 hash safely using O_NOFOLLOW | O_NONBLOCK
     static std::string calculateSHA256(const std::string& filepath);
 
-    // Capture file stats + hash atomically via open(O_NOFOLLOW) + fstat()
+    // Capture file stats + hash atomically via open(O_RDONLY | O_NOFOLLOW | O_NONBLOCK) + fstat()
     static bool captureMetadata(const std::string& filepath, FileMetadata& outMeta);
 
-    // Initialize or reconcile baseline snapshot for a directory
-    bool initializeBaseline(const std::string& targetDir);
+    // Initialize or reconcile baseline snapshot for a directory.
+    // When allowNewFiles is false (normal restart with existing DB), new files are NOT auto-trusted.
+    bool initializeBaseline(const std::string& targetDir, bool allowNewFiles = true);
 
     // Persist and load baseline database on disk (mode 0600 + checksum)
     bool saveBaselineDb() const;
-    bool loadBaselineDb();
+    BaselineLoadStatus loadBaselineDb();
+    void clearBaseline();
 
-    // Create a secure backup copy inside vault (0700 dirs, 0600 files)
+    // Create a secure atomic backup copy inside vault (0700 dirs, 0600 files)
     bool createSnapshot(const std::string& sourceFile);
 
     // Verify backup snapshot in vault against baseline SHA-256 before restore
@@ -59,10 +67,17 @@ public:
     // Get backup copy path in vault
     std::string getVaultBackupPath(const std::string& originalPath) const;
 
-    // Check if path resides inside the vault directory itself
+    // Containment checks (bidirectional vault vs monitored dir safety)
     bool isInsideVault(const std::string& path) const;
+    bool conflictsWithVault(const std::string& monitoredDir) const;
 
-    static std::string normalizePath(const std::string& path);
+    // Canonicalizes directory path (follows symlinks on directory)
+    static std::string normalizeDir(const std::string& path);
+
+    // Canonicalizes ONLY parent directory; preserves final filename without resolving symlinks
+    static std::string normalizeNoFollow(const std::string& path);
+
+    static bool isPathUnder(const std::string& child, const std::string& parent);
 
 private:
     std::string vaultDir_;

@@ -4,6 +4,7 @@
 #include "vault.hpp"
 #include "watcher.hpp"
 #include <string>
+#include <vector>
 #include <atomic>
 #include <cstdint>
 
@@ -27,8 +28,8 @@ public:
     // Main event handler (detects, logs in real time, and optionally heals)
     bool autoHeal(const std::string& filepath, uint32_t inotifyMask);
 
-    // Reconcile all baseline files against live filesystem (startup & overflow recovery)
-    void reconcileAll();
+    // Reconcile baseline files under monitoredRoots against live filesystem
+    void reconcileAll(const std::vector<std::string>& monitoredRoots);
 
     // Audit & Attack Statistics
     SecurityStats getStats() const;
@@ -51,7 +52,9 @@ private:
     std::atomic<uint64_t> failedRollbacks_{0};
 
     bool restoreContentAndMetadata(const std::string& filepath, const FileMetadata& baseline);
+    bool restoreMetadataFd(const std::string& filepath, const FileMetadata& baseline, bool fixOwner, bool fixPerm);
     bool restoreDirectoryTree(const std::string& dirPath);
+    void scanDirectoryForUntracked(const std::string& dirPath);
     void appendAuditEvent(const std::string& eventType, const std::string& target, const std::string& outcome) const;
 };
 

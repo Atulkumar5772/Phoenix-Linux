@@ -16,22 +16,32 @@ void signalHandler(int signum) {
     }
 }
 
+void installSignalHandlers() {
+    struct sigaction sa {};
+    sa.sa_handler = signalHandler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; // Disable SA_RESTART so blocking syscalls interrupt immediately on SIGTERM/SIGINT
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
+}
+
 void printHelp() {
     Logger::banner();
     std::cout << "Usage: ./bin/phoenix-linux [OPTIONS]\n\n";
     std::cout << "Options:\n";
     std::cout << "  -c, --config <file>    Path to configuration file (default: config/phoenix.conf)\n";
     std::cout << "  -d, --dir <path>       Direct single directory to monitor\n";
+    std::cout << "  --rebaseline           Discard existing baseline DB and re-snapshot current files\n";
     std::cout << "  -h, --help             Show this help menu\n";
     std::cout << "  -v, --version          Show version information\n\n";
 }
 
 int main(int argc, char* argv[]) {
-    std::signal(SIGINT, signalHandler);
-    std::signal(SIGTERM, signalHandler);
+    installSignalHandlers();
 
     std::string configFile = "config/phoenix.conf";
     bool explicitConfig = false;
+    bool rebaseline = false;
     std::string cliOverrideDir = "";
 
     for (int i = 1; i < argc; ++i) {
@@ -42,6 +52,8 @@ int main(int argc, char* argv[]) {
         } else if (arg == "-v" || arg == "--version") {
             std::cout << "Phoenix-Linux v2.0.0 (Linux Kernel inotify & Self-Healing Daemon)\n";
             return 0;
+        } else if (arg == "--rebaseline") {
+            rebaseline = true;
         } else if (arg == "-c" || arg == "--config") {
             if (i + 1 >= argc) {
                 Logger::critical("Missing argument for " + arg);
@@ -87,13 +99,23 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // 3. Load persisted baseline (if any) & initialize/reconcile directories
+    // 3. Load persisted baseline DB (fail-closed on corruption unless --rebaseline is passed)
     Vault vault(config.vaultDir);
-    vault.loadBaselineDb();
+    BaselineLoadStatus loadStatus = vault.loadBaselineDb();
+    if (loadStatus == BaselineLoadStatus::CORRUPTED && !rebaseline) {
+        Logger::critical("Refusing to start with corrupted/tampered baseline DB! Inspect vault or pass --rebaseline.");
+        return 1;
+    }
+    if (rebaseline) {
+        Logger::warn("--rebaseline flag active: rebuilding trusted baseline from current disk state.");
+        vault.clearBaseline();
+    }
+
+    const bool allowNewFiles = (loadStatus == BaselineLoadStatus::NOT_FOUND || rebaseline);
 
     size_t activeDirs = 0;
     for (const auto& dir : config.monitoredDirectories) {
-        if (!vault.initializeBaseline(dir)) {
+        if (!vault.initializeBaseline(dir, allowNewFiles)) {
             Logger::critical("Failed to initialize baseline for: " + dir);
             continue;
         }
@@ -109,16 +131,16 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // 4. Initialize Rollback Engine & reconcile any tampering that happened while stopped
+    // 4. Initialize Rollback Engine & reconcile any offline tampering immediately
     RollbackEngine rollback(vault, &watcher, config.autoRollback, "phoenix-audit.log");
-    rollback.reconcileAll();
+    rollback.reconcileAll(config.monitoredDirectories);
 
     // 5. Wire Event & Overflow Callbacks (always detect/log even if auto_rollback=false)
     watcher.setCallback([&rollback](const std::string& filepath, uint32_t mask) {
         rollback.autoHeal(filepath, mask);
     });
-    watcher.setOverflowCallback([&rollback]() {
-        rollback.reconcileAll();
+    watcher.setOverflowCallback([&rollback, &config]() {
+        rollback.reconcileAll(config.monitoredDirectories);
     });
 
     // 6. Start Event Loop
