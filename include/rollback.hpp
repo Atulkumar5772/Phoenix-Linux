@@ -2,11 +2,9 @@
 #define ROLLBACK_HPP
 
 #include "vault.hpp"
+#include "watcher.hpp"
 #include <string>
-#include <unordered_map>
-#include <mutex>
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 
 struct SecurityStats {
@@ -15,30 +13,33 @@ struct SecurityStats {
     uint64_t permissionRollbacks = 0;
     uint64_t ownershipRollbacks = 0;
     uint64_t deletionRollbacks = 0;
+    uint64_t untrackedAlerts = 0;
     uint64_t failedRollbacks = 0;
 };
 
 class RollbackEngine {
 public:
-    explicit RollbackEngine(Vault& vault);
+    RollbackEngine(Vault& vault,
+                   Watcher* watcher = nullptr,
+                   bool autoRollback = true,
+                   const std::string& auditLogPath = "phoenix-audit.log");
 
-    // Main self-healing function
+    // Main event handler (detects, logs in real time, and optionally heals)
     bool autoHeal(const std::string& filepath, uint32_t inotifyMask);
 
-    // Anti-Loop Protection methods (time-windowed suppression)
-    bool isSuppressed(const std::string& filepath);
-    void suppressEvent(const std::string& filepath, int durationMs = 100);
-    void unsuppressEvent(const std::string& filepath);
+    // Reconcile all baseline files against live filesystem (startup & overflow recovery)
+    void reconcileAll();
 
     // Audit & Attack Statistics
     SecurityStats getStats() const;
     void printAuditSummary() const;
-    void saveAuditReport(const std::string& reportPath = "phoenix-audit.log") const;
+    void saveAuditReport(const std::string& reportPath = "") const;
 
 private:
     Vault& vault_;
-    std::unordered_map<std::string, std::chrono::steady_clock::time_point> suppressedUntil_;
-    std::mutex suppressMutex_;
+    Watcher* watcher_;
+    bool autoRollback_;
+    std::string auditLogPath_;
 
     // Attack & Rollback Counters
     std::atomic<uint64_t> totalEvents_{0};
@@ -46,9 +47,12 @@ private:
     std::atomic<uint64_t> permissionRollbacks_{0};
     std::atomic<uint64_t> ownershipRollbacks_{0};
     std::atomic<uint64_t> deletionRollbacks_{0};
+    std::atomic<uint64_t> untrackedAlerts_{0};
     std::atomic<uint64_t> failedRollbacks_{0};
 
     bool restoreContentAndMetadata(const std::string& filepath, const FileMetadata& baseline);
+    bool restoreDirectoryTree(const std::string& dirPath);
+    void appendAuditEvent(const std::string& eventType, const std::string& target, const std::string& outcome) const;
 };
 
 #endif // ROLLBACK_HPP

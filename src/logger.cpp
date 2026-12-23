@@ -1,9 +1,10 @@
 #include "logger.hpp"
 #include <chrono>
+#include <ctime>
 #include <iomanip>
 #include <sstream>
+#include <unistd.h>
 
-// ANSI Color Codes
 #define RESET   "\033[0m"
 #define RED     "\033[1;31m"
 #define GREEN   "\033[1;32m"
@@ -15,29 +16,36 @@
 std::string Logger::getCurrentTime() {
     auto now = std::chrono::system_clock::now();
     auto in_time_t = std::chrono::system_clock::to_time_t(now);
+    struct tm tmBuf {};
+    localtime_r(&in_time_t, &tmBuf);
     std::stringstream ss;
-    ss << std::put_time(std::localtime(&in_time_t), "%Y-%m-%d %H:%M:%S");
+    ss << std::put_time(&tmBuf, "%Y-%m-%d %H:%M:%S");
     return ss.str();
 }
 
 void Logger::log(LogLevel level, const std::string& message) {
     std::string timestamp = getCurrentTime();
-    
+    const bool useColor = (isatty(STDOUT_FILENO) == 1);
+
+    auto c = [useColor](const char* code) -> const char* {
+        return useColor ? code : "";
+    };
+
     switch (level) {
         case LogLevel::INFO:
-            std::cout << BLUE << "[" << timestamp << "] [INFO] " << RESET << message << "\n";
+            std::cout << c(BLUE) << "[" << timestamp << "] [INFO] " << c(RESET) << message << std::endl;
             break;
         case LogLevel::WARN:
-            std::cout << YELLOW << "[" << timestamp << "] [WARN] " << RESET << message << "\n";
+            std::cout << c(YELLOW) << "[" << timestamp << "] [WARN] " << c(RESET) << message << std::endl;
             break;
         case LogLevel::CRITICAL:
-            std::cout << RED << "[" << timestamp << "] [CRITICAL] 🚨 " << RESET << BOLD << message << RESET << "\n";
+            std::cout << c(RED) << "[" << timestamp << "] [CRITICAL] " << c(RESET) << c(BOLD) << message << c(RESET) << std::endl;
             break;
         case LogLevel::RESTORE:
-            std::cout << CYAN << "[" << timestamp << "] [RESTORE] 🔥 " << RESET << message << "\n";
+            std::cout << c(CYAN) << "[" << timestamp << "] [RESTORE] " << c(RESET) << message << std::endl;
             break;
         case LogLevel::SUCCESS:
-            std::cout << GREEN << "[" << timestamp << "] [SUCCESS] ✅ " << RESET << message << "\n";
+            std::cout << c(GREEN) << "[" << timestamp << "] [SUCCESS] " << c(RESET) << message << std::endl;
             break;
     }
 }
@@ -49,13 +57,17 @@ void Logger::restore(const std::string& msg)  { log(LogLevel::RESTORE, msg); }
 void Logger::success(const std::string& msg)  { log(LogLevel::SUCCESS, msg); }
 
 void Logger::banner() {
-    std::cout << CYAN << R"(
+    const bool useColor = (isatty(STDOUT_FILENO) == 1);
+    if (useColor) std::cout << CYAN;
+    std::cout << R"(
   ____  _                      _         _     _                  
  |  _ \| |__   ___   ___ _ __ (_)_  __  | |   (_)_ __  _   ___  __
  | |_) | '_ \ / _ \ / _ \ '_ \| \ \/ /  | |   | | '_ \| | | \ \/ /
  |  __/| | | | (_) |  __/ | | | |>  <   | |___| | | | | |_| |>  < 
  |_|   |_| |_|\___/ \___|_| |_|_/_/\_\  |_____|_|_| |_|\__,_/_/\_\
-)" << RESET;
-    std::cout << BOLD << " [ Phoenix-Linux: Kernel inotify Integrity & Self-Healing Daemon ]\n" << RESET;
-    std::cout << "-------------------------------------------------------------------\n";
+)";
+    if (useColor) std::cout << RESET << BOLD;
+    std::cout << " [ Phoenix-Linux: Kernel inotify Integrity & Self-Healing Daemon ]\n";
+    if (useColor) std::cout << RESET;
+    std::cout << "-------------------------------------------------------------------\n" << std::flush;
 }

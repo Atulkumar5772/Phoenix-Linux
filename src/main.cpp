@@ -7,13 +7,12 @@
 #include <string>
 #include <vector>
 #include <csignal>
-#include <atomic>
 
-std::atomic<bool> g_running(true);
+volatile sig_atomic_t g_running = 1;
 
 void signalHandler(int signum) {
     if (signum == SIGINT || signum == SIGTERM) {
-        g_running = false;
+        g_running = 0;
     }
 }
 
@@ -32,6 +31,7 @@ int main(int argc, char* argv[]) {
     std::signal(SIGTERM, signalHandler);
 
     std::string configFile = "config/phoenix.conf";
+    bool explicitConfig = false;
     std::string cliOverrideDir = "";
 
     for (int i = 1; i < argc; ++i) {
@@ -40,12 +40,25 @@ int main(int argc, char* argv[]) {
             printHelp();
             return 0;
         } else if (arg == "-v" || arg == "--version") {
-            std::cout << "Phoenix-Linux v1.0.0 (Linux Kernel inotify & Self-Healing Daemon)\n";
+            std::cout << "Phoenix-Linux v2.0.0 (Linux Kernel inotify & Self-Healing Daemon)\n";
             return 0;
         } else if (arg == "-c" || arg == "--config") {
-            if (i + 1 < argc) configFile = argv[++i];
+            if (i + 1 >= argc) {
+                Logger::critical("Missing argument for " + arg);
+                return 1;
+            }
+            configFile = argv[++i];
+            explicitConfig = true;
         } else if (arg == "-d" || arg == "--dir") {
-            if (i + 1 < argc) cliOverrideDir = argv[++i];
+            if (i + 1 >= argc) {
+                Logger::critical("Missing argument for " + arg);
+                return 1;
+            }
+            cliOverrideDir = argv[++i];
+        } else {
+            Logger::critical("Unknown CLI option: " + arg);
+            printHelp();
+            return 1;
         }
     }
 
@@ -54,40 +67,64 @@ int main(int argc, char* argv[]) {
 
     // 1. Load Configuration
     AppConfig config;
-    ConfigParser::loadConfig(configFile, config);
+    bool loaded = ConfigParser::loadConfig(configFile, config);
+    if (explicitConfig && !loaded) {
+        Logger::critical("Explicitly specified config file could not be loaded: " + configFile);
+        return 1;
+    }
     if (!cliOverrideDir.empty()) {
         config.monitoredDirectories.clear();
         config.monitoredDirectories.push_back(cliOverrideDir);
     }
     if (config.monitoredDirectories.empty()) {
-        config.monitoredDirectories.push_back("/tmp/test_protected");
+        Logger::critical("No monitored directories configured.");
+        return 1;
     }
 
-    // 2. Initialize Vault & Baseline across all directories
-    Vault vault(config.vaultDir);
-    for (const auto& dir : config.monitoredDirectories) {
-        vault.initializeBaseline(dir);
-    }
-
-    // 3. Initialize Rollback & Watcher Engines
-    RollbackEngine rollback(vault);
+    // 2. Initialize Watcher (fail-fast if kernel inotify init failed)
     Watcher watcher;
-
-    for (const auto& dir : config.monitoredDirectories) {
-        watcher.addWatch(dir, true);
+    if (!watcher.isValid()) {
+        return 1;
     }
 
-    // 4. Set Event Callback Handler
-    watcher.setCallback([&rollback, &config](const std::string& filepath, uint32_t mask) {
-        if (config.autoRollback) {
-            rollback.autoHeal(filepath, mask);
+    // 3. Load persisted baseline (if any) & initialize/reconcile directories
+    Vault vault(config.vaultDir);
+    vault.loadBaselineDb();
+
+    size_t activeDirs = 0;
+    for (const auto& dir : config.monitoredDirectories) {
+        if (!vault.initializeBaseline(dir)) {
+            Logger::critical("Failed to initialize baseline for: " + dir);
+            continue;
         }
+        if (!watcher.addWatch(dir, true)) {
+            Logger::critical("Failed to attach kernel watch for: " + dir);
+            continue;
+        }
+        activeDirs++;
+    }
+
+    if (activeDirs == 0) {
+        Logger::critical("Zero monitored directories could be initialized or watched. Exiting.");
+        return 1;
+    }
+
+    // 4. Initialize Rollback Engine & reconcile any tampering that happened while stopped
+    RollbackEngine rollback(vault, &watcher, config.autoRollback, "phoenix-audit.log");
+    rollback.reconcileAll();
+
+    // 5. Wire Event & Overflow Callbacks (always detect/log even if auto_rollback=false)
+    watcher.setCallback([&rollback](const std::string& filepath, uint32_t mask) {
+        rollback.autoHeal(filepath, mask);
+    });
+    watcher.setOverflowCallback([&rollback]() {
+        rollback.reconcileAll();
     });
 
-    // 5. Start Event Loop
+    // 6. Start Event Loop
     watcher.startWatching(g_running);
 
-    // 6. Print Security Audit & Attack Summary Report on Shutdown
+    // 7. Print Security Audit & Save Shutdown Summary
     rollback.printAuditSummary();
     rollback.saveAuditReport("phoenix-audit.log");
 

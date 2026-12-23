@@ -1,0 +1,34 @@
+name: Phoenix-Linux CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ libssl-dev pkg-config shellcheck
+
+      - name: Lint test scripts
+        run: shellcheck tests/test_tamper.sh
+
+      - name: Build release binary (-Wall -Wextra)
+        run: make clean && make
+
+      - name: Run 9-case security & tamper test suite
+        run: make test
+
+      - name: Build & test with AddressSanitizer + UBSan
+        run: |
+          make clean
+          make CXXFLAGS="-std=c++17 -Wall -Wextra -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Iinclude" \
+               LDFLAGS="-fsanitize=address,undefined -pthread -lssl -lcrypto"
+          make test

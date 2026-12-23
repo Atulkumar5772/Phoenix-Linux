@@ -6,6 +6,8 @@ After=local-fs.target
 [Service]
 Type=simple
 User=root
+StateDirectory=phoenix-linux
+ConfigurationDirectory=phoenix-linux
 WorkingDirectory=/var/lib/phoenix-linux
 ExecStart=/usr/local/bin/phoenix-linux --config /etc/phoenix-linux/phoenix.conf
 Restart=always
@@ -13,11 +15,17 @@ RestartSec=3s
 KillSignal=SIGTERM
 TimeoutStopSec=10s
 
-# Security Hardening (allows healing monitored system paths while locking down /home & kernel tunables)
+# Systemd Sandboxing & Privilege Hardening
+ProtectSystem=strict
 ProtectHome=read-only
+PrivateTmp=yes
+MemoryDenyWriteExecute=yes
+NoNewPrivileges=yes
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
-NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE
+ReadWritePaths=/var/lib/phoenix-linux /tmp
 
 [Install]
 WantedBy=multi-user.target

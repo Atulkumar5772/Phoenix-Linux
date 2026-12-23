@@ -1,4 +1,5 @@
 #include "watcher.hpp"
+#include "vault.hpp"
 #include "logger.hpp"
 #include <unistd.h>
 #include <poll.h>
@@ -6,19 +7,30 @@
 #include <cstring>
 #include <cerrno>
 #include <vector>
-#include <iostream>
 
 namespace fs = std::filesystem;
 
 Watcher::Watcher() : inotifyFd_(-1) {
     inotifyFd_ = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (inotifyFd_ < 0) {
-        Logger::critical("Failed to initialize Linux inotify kernel subsystem!");
+        Logger::critical("Failed to initialize Linux inotify kernel subsystem (errno=" + std::to_string(errno) + ")");
     }
 }
 
 Watcher::~Watcher() {
     stopWatching();
+}
+
+bool Watcher::isValid() const {
+    return inotifyFd_ >= 0;
+}
+
+void Watcher::removeWatchDescriptor(int wd) {
+    auto it = watchDescriptors_.find(wd);
+    if (it != watchDescriptors_.end()) {
+        pathDescriptors_.erase(it->second);
+        watchDescriptors_.erase(it);
+    }
 }
 
 void Watcher::stopWatching() {
@@ -34,33 +46,40 @@ void Watcher::stopWatching() {
 }
 
 bool Watcher::addWatch(const std::string& directoryPath, bool recursive) {
-    if (inotifyFd_ < 0 || !fs::exists(directoryPath)) {
+    std::string normDir = Vault::normalizePath(directoryPath);
+    std::error_code ec;
+    if (inotifyFd_ < 0 || !fs::exists(normDir, ec) || !fs::is_directory(normDir, ec)) {
         return false;
     }
 
-    uint32_t mask = IN_CLOSE_WRITE | IN_DELETE | IN_ATTRIB | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE_SELF;
+    uint32_t mask = IN_CLOSE_WRITE | IN_DELETE | IN_ATTRIB | IN_MOVED_FROM | IN_MOVED_TO |
+                    IN_CREATE | IN_DELETE_SELF | IN_MOVE_SELF;
 
-    auto attachWatch = [this, mask](const std::string& rawPath) {
-        std::string path = fs::path(rawPath).lexically_normal().string();
+    auto attachWatch = [this, mask](const std::string& rawPath) -> bool {
+        std::string path = Vault::normalizePath(rawPath);
         if (pathDescriptors_.find(path) != pathDescriptors_.end()) {
-            return;
+            return true;
         }
         int wd = inotify_add_watch(inotifyFd_, path.c_str(), mask);
         if (wd >= 0) {
             watchDescriptors_[wd] = path;
             pathDescriptors_[path] = wd;
             Logger::info("  [Kernel Watch Attached] " + path + " (wd: " + std::to_string(wd) + ")");
-        } else {
-            Logger::warn("Could not attach watch to: " + path + " (errno=" + std::to_string(errno) + ")");
+            return true;
         }
+        Logger::warn("Could not attach watch to: " + path + " (errno=" + std::to_string(errno) + ")");
+        return false;
     };
 
-    attachWatch(directoryPath);
+    if (!attachWatch(normDir)) {
+        return false;
+    }
 
     if (recursive) {
         try {
-            for (const auto& entry : fs::recursive_directory_iterator(directoryPath)) {
-                if (entry.is_directory()) {
+            for (const auto& entry : fs::recursive_directory_iterator(
+                     normDir, fs::directory_options::skip_permission_denied)) {
+                if (entry.is_directory() && !entry.is_symlink()) {
                     attachWatch(entry.path().string());
                 }
             }
@@ -73,7 +92,11 @@ bool Watcher::addWatch(const std::string& directoryPath, bool recursive) {
 }
 
 void Watcher::setCallback(EventCallback callback) {
-    eventCallback_ = callback;
+    eventCallback_ = std::move(callback);
+}
+
+void Watcher::setOverflowCallback(OverflowCallback callback) {
+    overflowCallback_ = std::move(callback);
 }
 
 void Watcher::processEvents(char* buffer, ssize_t numBytes) {
@@ -82,21 +105,45 @@ void Watcher::processEvents(char* buffer, ssize_t numBytes) {
         struct inotify_event* event = reinterpret_cast<struct inotify_event*>(&buffer[i]);
 
         if (event->mask & IN_Q_OVERFLOW) {
-            Logger::critical("Kernel inotify event queue overflowed! Some filesystem events may have been dropped.");
+            Logger::critical("Kernel inotify event queue overflowed! Triggering full baseline reconciliation...");
+            if (overflowCallback_) {
+                overflowCallback_();
+            }
+            i += sizeof(struct inotify_event) + event->len;
+            continue;
         }
 
-        if (event->len > 0) {
-            auto it = watchDescriptors_.find(event->wd);
-            if (it != watchDescriptors_.end()) {
-                std::string dirPath = it->second;
-                std::string fullPath = (fs::path(dirPath) / event->name).lexically_normal().string();
+        if (event->mask & IN_IGNORED) {
+            removeWatchDescriptor(event->wd);
+            i += sizeof(struct inotify_event) + event->len;
+            continue;
+        }
 
-                if ((event->mask & IN_ISDIR) && (event->mask & IN_CREATE)) {
-                    addWatch(fullPath, true);
+        auto it = watchDescriptors_.find(event->wd);
+        if (it != watchDescriptors_.end()) {
+            std::string dirPath = it->second;
+
+            if (event->len == 0) {
+                // Directory-level self event (e.g. watched subdir deleted or moved)
+                if (event->mask & (IN_DELETE_SELF | IN_MOVE_SELF)) {
+                    removeWatchDescriptor(event->wd);
+                    if (eventCallback_) {
+                        eventCallback_(dirPath, event->mask | IN_ISDIR);
+                    }
                 }
+            } else {
+                std::string name(event->name);
+                // Ignore our own atomic staging temp files
+                if (name.find(".phoenix_tmp.") == std::string::npos) {
+                    std::string fullPath = Vault::normalizePath((fs::path(dirPath) / name).string());
 
-                if (eventCallback_) {
-                    eventCallback_(fullPath, event->mask);
+                    if ((event->mask & IN_ISDIR) && (event->mask & (IN_CREATE | IN_MOVED_TO))) {
+                        addWatch(fullPath, true);
+                    }
+
+                    if (eventCallback_) {
+                        eventCallback_(fullPath, event->mask);
+                    }
                 }
             }
         }
@@ -105,7 +152,7 @@ void Watcher::processEvents(char* buffer, ssize_t numBytes) {
     }
 }
 
-void Watcher::startWatching(const std::atomic<bool>& runningFlag) {
+void Watcher::startWatching(const volatile sig_atomic_t& runningFlag) {
     if (inotifyFd_ < 0) {
         Logger::critical("Cannot start watching: inotify file descriptor is invalid.");
         return;
@@ -120,7 +167,7 @@ void Watcher::startWatching(const std::atomic<bool>& runningFlag) {
     pfd.fd = inotifyFd_;
     pfd.events = POLLIN;
 
-    while (runningFlag.load()) {
+    while (runningFlag) {
         int pollResult = poll(&pfd, 1, 200);
 
         if (pollResult > 0) {
@@ -131,7 +178,7 @@ void Watcher::startWatching(const std::atomic<bool>& runningFlag) {
                 }
             }
         } else if (pollResult < 0 && errno != EINTR) {
-            Logger::critical("Poll error in watcher loop!");
+            Logger::critical("Poll error in watcher loop (errno=" + std::to_string(errno) + ")");
             break;
         }
     }

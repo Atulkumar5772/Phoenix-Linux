@@ -3,37 +3,63 @@
 #include <filesystem>
 #include <sys/stat.h>
 #include <sys/inotify.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <cstdio>
+#include <ctime>
+#include <chrono>
+#include <random>
+#include <sstream>
 #include <fstream>
 #include <iostream>
 #include <iomanip>
 
 namespace fs = std::filesystem;
 
-RollbackEngine::RollbackEngine(Vault& vault) : vault_(vault) {}
-
-bool RollbackEngine::isSuppressed(const std::string& filepath) {
-    std::lock_guard<std::mutex> lock(suppressMutex_);
-    auto it = suppressedUntil_.find(filepath);
-    if (it == suppressedUntil_.end()) {
-        return false;
-    }
-    if (std::chrono::steady_clock::now() < it->second) {
-        return true;
-    }
-    suppressedUntil_.erase(it);
-    return false;
+namespace {
+std::string generateRandomHexSuffix() {
+    std::random_device rd;
+    std::mt19937_64 gen(rd());
+    std::uniform_int_distribution<uint64_t> dis;
+    std::ostringstream oss;
+    oss << std::hex << std::setw(16) << std::setfill('0') << dis(gen);
+    return oss.str();
 }
 
-void RollbackEngine::suppressEvent(const std::string& filepath, int durationMs) {
-    std::lock_guard<std::mutex> lock(suppressMutex_);
-    suppressedUntil_[filepath] = std::chrono::steady_clock::now() + std::chrono::milliseconds(durationMs);
+std::string utcTimestampIso() {
+    auto now = std::chrono::system_clock::now();
+    std::time_t t = std::chrono::system_clock::to_time_t(now);
+    struct tm tmBuf {};
+    gmtime_r(&t, &tmBuf);
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tmBuf);
+    return std::string(buf);
 }
+} // namespace
 
-void RollbackEngine::unsuppressEvent(const std::string& filepath) {
-    std::lock_guard<std::mutex> lock(suppressMutex_);
-    suppressedUntil_.erase(filepath);
+RollbackEngine::RollbackEngine(Vault& vault,
+                               Watcher* watcher,
+                               bool autoRollback,
+                               const std::string& auditLogPath)
+    : vault_(vault),
+      watcher_(watcher),
+      autoRollback_(autoRollback),
+      auditLogPath_(auditLogPath) {}
+
+void RollbackEngine::appendAuditEvent(const std::string& eventType,
+                                      const std::string& target,
+                                      const std::string& outcome) const {
+    if (auditLogPath_.empty()) return;
+    int fd = open(auditLogPath_.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
+    if (fd < 0) return;
+    fchmod(fd, 0600);
+
+    std::ostringstream oss;
+    oss << utcTimestampIso() << " | " << eventType << " | " << target << " | " << outcome << "\n";
+    std::string line = oss.str();
+    ssize_t written = write(fd, line.data(), line.size());
+    (void)written;
+    close(fd);
 }
 
 SecurityStats RollbackEngine::getStats() const {
@@ -43,6 +69,7 @@ SecurityStats RollbackEngine::getStats() const {
     s.permissionRollbacks = permissionRollbacks_.load();
     s.ownershipRollbacks = ownershipRollbacks_.load();
     s.deletionRollbacks = deletionRollbacks_.load();
+    s.untrackedAlerts = untrackedAlerts_.load();
     s.failedRollbacks = failedRollbacks_.load();
     return s;
 }
@@ -53,111 +80,252 @@ void RollbackEngine::printAuditSummary() const {
     uint64_t perm = permissionRollbacks_.load();
     uint64_t owner = ownershipRollbacks_.load();
     uint64_t del = deletionRollbacks_.load();
+    uint64_t untracked = untrackedAlerts_.load();
     uint64_t failed = failedRollbacks_.load();
     uint64_t totalBlocked = content + perm + owner + del;
     uint64_t totalAttempts = totalBlocked + failed;
-    double successRate = totalAttempts > 0 ? (100.0 * static_cast<double>(totalBlocked) / static_cast<double>(totalAttempts)) : 100.0;
+    double successRate = totalAttempts > 0
+        ? (100.0 * static_cast<double>(totalBlocked) / static_cast<double>(totalAttempts))
+        : 100.0;
 
-    std::cout << "\n\033[1;36m=============================================================\033[0m\n";
-    std::cout << "\033[1;36m          🔥  PHOENIX-LINUX SECURITY AUDIT REPORT            \033[0m\n";
-    std::cout << "\033[1;36m=============================================================\033[0m\n";
-    std::cout << "  • Total Kernel Events Processed   : \033[1;33m" << total << "\033[0m\n";
-    std::cout << "  • Content Tampering Blocked       : \033[1;31m" << content << "\033[0m\n";
-    std::cout << "  • Permission Tampering Reverted   : \033[1;35m" << perm << "\033[0m\n";
-    std::cout << "  • Ownership Tampering Reverted    : \033[1;35m" << owner << "\033[0m\n";
-    std::cout << "  • Deletions / Moves Resurrected   : \033[1;31m" << del << "\033[0m\n";
-    std::cout << "  • Failed Rollbacks                : \033[1;31m" << failed << "\033[0m\n";
+    std::cout << "\n=============================================================\n";
+    std::cout << "            PHOENIX-LINUX SECURITY AUDIT REPORT              \n";
+    std::cout << "=============================================================\n";
+    std::cout << "  * Total Kernel Events Processed   : " << total << "\n";
+    std::cout << "  * Content Tampering Blocked       : " << content << "\n";
+    std::cout << "  * Permission Tampering Reverted   : " << perm << "\n";
+    std::cout << "  * Ownership Tampering Reverted    : " << owner << "\n";
+    std::cout << "  * Deletions / Moves Resurrected   : " << del << "\n";
+    std::cout << "  * Untracked New Files Alerted     : " << untracked << "\n";
+    std::cout << "  * Failed Rollbacks                : " << failed << "\n";
     std::cout << "  -----------------------------------------------------------\n";
-    std::cout << "  • Total Attacks Neutralized       : \033[1;32m" << totalBlocked << "\033[0m\n";
-    std::cout << "  • Defense Success Rate            : \033[1;32m" << std::fixed << std::setprecision(1) << successRate << "%\033[0m\n";
-    std::cout << "\033[1;36m=============================================================\033[0m\n\n";
+    std::cout << "  * Total Attacks Neutralized       : " << totalBlocked << "\n";
+    std::cout << "  * Defense Success Rate            : " << std::fixed << std::setprecision(1) << successRate << "%\n";
+    std::cout << "=============================================================\n\n";
 }
 
 void RollbackEngine::saveAuditReport(const std::string& reportPath) const {
-    std::ofstream out(reportPath, std::ios::app);
-    if (!out.is_open()) return;
+    const std::string& targetPath = reportPath.empty() ? auditLogPath_ : reportPath;
+    if (targetPath.empty()) return;
+
+    int fd = open(targetPath.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
+    if (fd < 0) return;
+    fchmod(fd, 0600);
 
     uint64_t content = contentRollbacks_.load();
     uint64_t perm = permissionRollbacks_.load();
     uint64_t owner = ownershipRollbacks_.load();
     uint64_t del = deletionRollbacks_.load();
+    uint64_t untracked = untrackedAlerts_.load();
     uint64_t failed = failedRollbacks_.load();
 
-    out << "=== Phoenix-Linux Security Audit Record ===\n";
-    out << "Content Rollbacks: " << content << "\n";
-    out << "Permission Rollbacks: " << perm << "\n";
-    out << "Ownership Rollbacks: " << owner << "\n";
-    out << "Deletion/Move Resurrections: " << del << "\n";
-    out << "Failed Rollbacks: " << failed << "\n";
-    out << "Total Attacks Neutralized: " << (content + perm + owner + del) << "\n";
-    out << "===========================================\n\n";
+    std::ostringstream out;
+    out << "=== Phoenix-Linux Shutdown Summary (" << utcTimestampIso() << ") ===\n"
+        << "Content Rollbacks: " << content << "\n"
+        << "Permission Rollbacks: " << perm << "\n"
+        << "Ownership Rollbacks: " << owner << "\n"
+        << "Deletion/Move Resurrections: " << del << "\n"
+        << "Untracked File Alerts: " << untracked << "\n"
+        << "Failed Rollbacks: " << failed << "\n"
+        << "Total Attacks Neutralized: " << (content + perm + owner + del) << "\n"
+        << "============================================================\n\n";
+    std::string summary = out.str();
+    ssize_t written = write(fd, summary.data(), summary.size());
+    (void)written;
+    close(fd);
 }
 
 bool RollbackEngine::restoreContentAndMetadata(const std::string& filepath, const FileMetadata& baseline) {
-    std::string backupPath = vault_.getVaultBackupPath(filepath);
-    if (!fs::exists(backupPath)) {
-        Logger::critical("Cannot rollback! Backup snapshot not found in vault: " + backupPath);
+    if (!vault_.verifyBackupIntegrity(filepath, baseline)) {
+        appendAuditEvent("VAULT_TAMPER", filepath, "REFUSED_POISONED_BACKUP");
         failedRollbacks_++;
         return false;
     }
 
-    std::string tempPath = filepath + ".phoenix_tmp";
-    try {
-        suppressEvent(filepath);
-        suppressEvent(tempPath);
-
-        fs::copy_file(backupPath, tempPath, fs::copy_options::overwrite_existing);
-
-        if (chmod(tempPath.c_str(), baseline.permissions) != 0) {
-            Logger::warn("Warning: Could not restore exact chmod permissions on " + filepath);
-        }
-        if (chown(tempPath.c_str(), baseline.uid, baseline.gid) != 0) {
-            // Non-root execution cannot chown to another user; handled gracefully
-        }
-
-        if (std::rename(tempPath.c_str(), filepath.c_str()) != 0) {
-            std::error_code ec;
-            fs::remove(tempPath, ec);
-            Logger::critical("Atomic rename rollback failed on " + filepath);
+    std::string backupPath = vault_.getVaultBackupPath(filepath);
+    fs::path parentDir = fs::path(filepath).parent_path();
+    std::error_code ec;
+    if (!parentDir.empty() && !fs::exists(parentDir, ec)) {
+        if (!fs::create_directories(parentDir, ec) && ec) {
+            Logger::critical("Failed to recreate parent directory " + parentDir.string() + ": " + ec.message());
             failedRollbacks_++;
             return false;
         }
+        if (watcher_) {
+            watcher_->addWatch(parentDir.string(), true);
+        }
+    }
 
-        // Refresh suppression window after atomic rename so trailing inotify echoes are absorbed
-        suppressEvent(filepath);
-        Logger::restore("PHOENIX RESURRECTION COMPLETE: Restored authentic state for: " + filepath);
-        Logger::success("Permissions and SHA-256 integrity restored!");
-        return true;
-    } catch (const std::exception& e) {
-        std::error_code ec;
-        fs::remove(tempPath, ec);
-        Logger::critical("Rollback failure on " + filepath + ": " + e.what());
-        unsuppressEvent(filepath);
+    int srcFd = open(backupPath.c_str(), O_RDONLY | O_NOFOLLOW);
+    if (srcFd < 0) {
+        Logger::critical("Cannot open verified vault backup: " + backupPath);
         failedRollbacks_++;
         return false;
+    }
+
+    std::string tempPath = filepath + ".phoenix_tmp." + generateRandomHexSuffix();
+    int dstFd = open(tempPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (dstFd < 0) {
+        close(srcFd);
+        Logger::critical("Failed to create secure staging file " + tempPath);
+        failedRollbacks_++;
+        return false;
+    }
+
+    char buffer[8192];
+    ssize_t n = 0;
+    bool copyOk = true;
+    while ((n = read(srcFd, buffer, sizeof(buffer))) > 0) {
+        ssize_t written = 0;
+        while (written < n) {
+            ssize_t w = write(dstFd, buffer + written, static_cast<size_t>(n - written));
+            if (w <= 0) {
+                copyOk = false;
+                break;
+            }
+            written += w;
+        }
+        if (!copyOk) break;
+    }
+    if (n < 0) copyOk = false;
+    close(srcFd);
+
+    if (!copyOk) {
+        close(dstFd);
+        unlink(tempPath.c_str());
+        Logger::critical("Failed copying vault bytes for " + filepath);
+        failedRollbacks_++;
+        return false;
+    }
+
+    // Apply ownership FIRST, then permissions SECOND so SUID/SGID bits are preserved
+    if (fchown(dstFd, baseline.uid, baseline.gid) != 0) {
+        // Non-root execution cannot fchown to another user; handled gracefully
+    }
+    if (fchmod(dstFd, baseline.permissions) != 0) {
+        Logger::warn("Warning: Could not restore exact chmod permissions on " + filepath);
+    }
+
+    fsync(dstFd);
+    close(dstFd);
+
+    if (std::rename(tempPath.c_str(), filepath.c_str()) != 0) {
+        unlink(tempPath.c_str());
+        Logger::critical("Atomic rename rollback failed on " + filepath);
+        failedRollbacks_++;
+        return false;
+    }
+
+    Logger::restore("PHOENIX RESURRECTION COMPLETE: Restored authentic state for: " + filepath);
+    return true;
+}
+
+bool RollbackEngine::restoreDirectoryTree(const std::string& dirPath) {
+    auto entries = vault_.getBaselinesUnderDir(dirPath);
+    if (entries.empty()) {
+        return false;
+    }
+
+    std::error_code ec;
+    fs::create_directories(dirPath, ec);
+    if (watcher_) {
+        watcher_->addWatch(dirPath, true);
+    }
+
+    bool allOk = true;
+    for (const auto& meta : entries) {
+        if (restoreContentAndMetadata(meta.path, meta)) {
+            deletionRollbacks_++;
+            appendAuditEvent("DIR_RESURRECT", meta.path, "RESTORED");
+        } else {
+            allOk = false;
+        }
+    }
+    return allOk;
+}
+
+void RollbackEngine::reconcileAll() {
+    auto all = vault_.getAllBaselines();
+    for (const auto& meta : all) {
+        bool hashMismatch = false, permMismatch = false, ownerMismatch = false;
+        if (!vault_.verifyIntegrity(meta.path, hashMismatch, permMismatch, ownerMismatch)) {
+            continue;
+        }
+        if (hashMismatch) {
+            Logger::critical("RECONCILE TAMPER DETECTED: " + meta.path);
+            if (autoRollback_) {
+                if (restoreContentAndMetadata(meta.path, meta)) {
+                    contentRollbacks_++;
+                    appendAuditEvent("RECONCILE_CONTENT", meta.path, "RESTORED");
+                }
+            } else {
+                appendAuditEvent("RECONCILE_CONTENT", meta.path, "DETECTED_ONLY");
+            }
+        } else if (permMismatch || ownerMismatch) {
+            Logger::warn("RECONCILE METADATA DRIFT: " + meta.path);
+            if (autoRollback_) {
+                if (permMismatch && chmod(meta.path.c_str(), meta.permissions) == 0) {
+                    permissionRollbacks_++;
+                    appendAuditEvent("RECONCILE_PERM", meta.path, "RESTORED");
+                }
+                if (ownerMismatch && chown(meta.path.c_str(), meta.uid, meta.gid) == 0) {
+                    ownershipRollbacks_++;
+                    appendAuditEvent("RECONCILE_OWNER", meta.path, "RESTORED");
+                }
+            } else {
+                appendAuditEvent("RECONCILE_META", meta.path, "DETECTED_ONLY");
+            }
+        }
     }
 }
 
 bool RollbackEngine::autoHeal(const std::string& filepath, uint32_t inotifyMask) {
-    std::string normPath = fs::path(filepath).lexically_normal().string();
-    if (isSuppressed(normPath)) {
+    std::string normPath = Vault::normalizePath(filepath);
+    if (vault_.isInsideVault(normPath)) {
         return true;
     }
 
     totalEvents_++;
 
+    // Directory deletion / move-away recovery
+    if ((inotifyMask & IN_ISDIR) && (inotifyMask & (IN_DELETE | IN_DELETE_SELF | IN_MOVED_FROM | IN_MOVE_SELF))) {
+        auto children = vault_.getBaselinesUnderDir(normPath);
+        if (!children.empty()) {
+            Logger::critical("DIRECTORY TAMPER DETECTED: Protected directory removed/moved: " + normPath);
+            if (!autoRollback_) {
+                appendAuditEvent("DIR_REMOVED", normPath, "DETECTED_ONLY");
+                return true;
+            }
+            return restoreDirectoryTree(normPath);
+        }
+        return true;
+    }
+
     FileMetadata baseline;
     if (!vault_.getBaseline(normPath, baseline)) {
+        // Alert on newly created / dropped files in monitored directories
+        if (!(inotifyMask & IN_ISDIR) && (inotifyMask & (IN_CREATE | IN_CLOSE_WRITE | IN_MOVED_TO))) {
+            if (fs::exists(normPath)) {
+                untrackedAlerts_++;
+                Logger::warn("UNTRACKED FILE DETECTED (not in baseline): " + normPath);
+                appendAuditEvent("UNTRACKED_FILE", normPath, "ALERTED");
+            }
+        }
         return false;
     }
 
     if (inotifyMask & (IN_DELETE | IN_DELETE_SELF | IN_MOVED_FROM)) {
-        if (restoreContentAndMetadata(normPath, baseline)) {
-            deletionRollbacks_++;
-            Logger::critical("DELETION/MOVE DETECTED: File " + normPath + " was removed or moved by attacker!");
-            Logger::warn("Current Attack Counter -> Deleted/Moved Files Resurrected: " + std::to_string(deletionRollbacks_.load()));
+        Logger::critical("DELETION/MOVE DETECTED: File " + normPath + " was removed or moved!");
+        if (!autoRollback_) {
+            appendAuditEvent("FILE_REMOVED", normPath, "DETECTED_ONLY");
             return true;
         }
+        if (restoreContentAndMetadata(normPath, baseline)) {
+            deletionRollbacks_++;
+            appendAuditEvent("FILE_REMOVED", normPath, "RESURRECTED");
+            return true;
+        }
+        appendAuditEvent("FILE_REMOVED", normPath, "RESTORE_FAILED");
         return false;
     }
 
@@ -165,29 +333,33 @@ bool RollbackEngine::autoHeal(const std::string& filepath, uint32_t inotifyMask)
         bool hashMismatch = false, permMismatch = false, ownerMismatch = false;
         vault_.verifyIntegrity(normPath, hashMismatch, permMismatch, ownerMismatch);
 
+        // Verification-based echo check: if live file already matches baseline, skip cleanly!
+        if (!hashMismatch && !permMismatch && !ownerMismatch) {
+            return true;
+        }
+
         if (hashMismatch) {
             Logger::critical("TAMPER DETECTED: Unauthorized modification on " + normPath);
-            if (restoreContentAndMetadata(normPath, baseline)) {
-                contentRollbacks_++;
-                Logger::warn("Current Attack Counter -> Content Tampering Blocked: " + std::to_string(contentRollbacks_.load()));
+            if (!autoRollback_) {
+                appendAuditEvent("CONTENT_TAMPER", normPath, "DETECTED_ONLY");
                 return true;
             }
+            if (restoreContentAndMetadata(normPath, baseline)) {
+                contentRollbacks_++;
+                appendAuditEvent("CONTENT_TAMPER", normPath, "RESTORED");
+                return true;
+            }
+            appendAuditEvent("CONTENT_TAMPER", normPath, "RESTORE_FAILED");
             return false;
         }
 
         if (permMismatch || ownerMismatch) {
-            suppressEvent(normPath);
-            bool ok = true;
-            if (permMismatch) {
-                Logger::warn("PERMISSION TAMPER DETECTED: Restoring permissions for " + normPath);
-                if (chmod(normPath.c_str(), baseline.permissions) != 0) {
-                    Logger::warn("Could not reset chmod on " + normPath);
-                    ok = false;
-                } else {
-                    permissionRollbacks_++;
-                    Logger::restore("Original permissions restored on: " + normPath);
-                }
+            if (!autoRollback_) {
+                appendAuditEvent("META_TAMPER", normPath, "DETECTED_ONLY");
+                return true;
             }
+            bool ok = true;
+            // Restore ownership FIRST, then permissions SECOND (so SUID/SGID isn't cleared)
             if (ownerMismatch) {
                 Logger::warn("OWNERSHIP TAMPER DETECTED: Restoring uid/gid for " + normPath);
                 if (chown(normPath.c_str(), baseline.uid, baseline.gid) != 0) {
@@ -195,10 +367,23 @@ bool RollbackEngine::autoHeal(const std::string& filepath, uint32_t inotifyMask)
                     ok = false;
                 } else {
                     ownershipRollbacks_++;
-                    Logger::restore("Original ownership restored on: " + normPath);
+                    appendAuditEvent("OWNER_TAMPER", normPath, "RESTORED");
                 }
             }
-            if (!ok) failedRollbacks_++;
+            if (permMismatch) {
+                Logger::warn("PERMISSION TAMPER DETECTED: Restoring permissions for " + normPath);
+                if (chmod(normPath.c_str(), baseline.permissions) != 0) {
+                    Logger::warn("Could not reset chmod on " + normPath);
+                    ok = false;
+                } else {
+                    permissionRollbacks_++;
+                    appendAuditEvent("PERM_TAMPER", normPath, "RESTORED");
+                }
+            }
+            if (!ok) {
+                failedRollbacks_++;
+                appendAuditEvent("META_TAMPER", normPath, "RESTORE_FAILED");
+            }
             return ok;
         }
     }
