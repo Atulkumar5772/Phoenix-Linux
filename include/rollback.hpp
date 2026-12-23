@@ -5,6 +5,8 @@
 #include "watcher.hpp"
 #include <string>
 #include <vector>
+#include <unordered_set>
+#include <mutex>
 #include <atomic>
 #include <cstdint>
 
@@ -50,6 +52,13 @@ private:
     std::atomic<uint64_t> deletionRollbacks_{0};
     std::atomic<uint64_t> untrackedAlerts_{0};
     std::atomic<uint64_t> failedRollbacks_{0};
+
+    std::unordered_set<std::string> activeTempPaths_;
+    std::mutex tempMutex_;
+
+    bool isInternalTempPath(const std::string& path);
+    void registerTempPath(const std::string& path);
+    void unregisterTempPath(const std::string& path);
 
     bool restoreContentAndMetadata(const std::string& filepath, const FileMetadata& baseline);
     bool restoreMetadataFd(const std::string& filepath, const FileMetadata& baseline, bool fixOwner, bool fixPerm);

@@ -99,8 +99,11 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // 3. Load persisted baseline DB (fail-closed on corruption unless --rebaseline is passed)
+    // 3. Acquire single-instance vault lock & load persisted baseline DB (fail-closed on corruption)
     Vault vault(config.vaultDir);
+    if (!vault.acquireLock()) {
+        return 1;
+    }
     BaselineLoadStatus loadStatus = vault.loadBaselineDb();
     if (loadStatus == BaselineLoadStatus::CORRUPTED && !rebaseline) {
         Logger::critical("Refusing to start with corrupted/tampered baseline DB! Inspect vault or pass --rebaseline.");

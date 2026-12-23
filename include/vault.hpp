@@ -24,6 +24,13 @@ enum class BaselineLoadStatus {
 class Vault {
 public:
     explicit Vault(const std::string& vaultStorageDir = ".vault");
+    ~Vault();
+
+    Vault(const Vault&) = delete;
+    Vault& operator=(const Vault&) = delete;
+
+    // Acquire exclusive non-blocking lock on vault/.phoenix.lock (prevents dual-daemon corruption)
+    bool acquireLock();
 
     // Compute SHA-256 hash using OpenSSL EVP from an already-open fd (no TOCTOU)
     static std::string calculateSHA256FromFd(int fd);
@@ -60,6 +67,7 @@ public:
 
     // Get all baseline entries under a directory prefix (for subdir delete/move recovery)
     std::vector<FileMetadata> getBaselinesUnderDir(const std::string& dirPath) const;
+    bool hasBaselinesUnderDir(const std::string& dirPath) const;
 
     // Get all baseline entries (for reconciliation / overflow recovery)
     std::vector<FileMetadata> getAllBaselines() const;
@@ -82,6 +90,7 @@ public:
 private:
     std::string vaultDir_;
     std::string vaultAbsDir_;
+    int lockFd_ = -1;
     std::unordered_map<std::string, FileMetadata> baselineDatabase_;
 };
 

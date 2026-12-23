@@ -6,6 +6,7 @@
 #include <iomanip>
 #include <openssl/evp.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <cerrno>
@@ -75,6 +76,31 @@ Vault::Vault(const std::string& vaultStorageDir) : vaultDir_(vaultStorageDir) {
     }
     chmod(vaultDir_.c_str(), 0700);
     vaultAbsDir_ = normalizeDir(vaultDir_);
+}
+
+Vault::~Vault() {
+    if (lockFd_ >= 0) {
+        flock(lockFd_, LOCK_UN);
+        close(lockFd_);
+        lockFd_ = -1;
+    }
+}
+
+bool Vault::acquireLock() {
+    if (lockFd_ >= 0) return true;
+    std::string lockPath = (fs::path(vaultAbsDir_) / ".phoenix.lock").string();
+    lockFd_ = open(lockPath.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
+    if (lockFd_ < 0) {
+        Logger::critical("Cannot open vault lock file: " + lockPath);
+        return false;
+    }
+    if (flock(lockFd_, LOCK_EX | LOCK_NB) != 0) {
+        Logger::critical("Another Phoenix-Linux instance is already using vault: " + vaultAbsDir_);
+        close(lockFd_);
+        lockFd_ = -1;
+        return false;
+    }
+    return true;
 }
 
 bool Vault::isInsideVault(const std::string& path) const {
@@ -367,13 +393,23 @@ void Vault::clearBaseline() {
 
 bool Vault::initializeBaseline(const std::string& targetDir, bool allowNewFiles) {
     std::string normTarget = normalizeDir(targetDir);
-    if (!fs::exists(normTarget) || !fs::is_directory(normTarget)) {
-        Logger::critical("Target directory does not exist: " + targetDir);
-        return false;
-    }
     if (conflictsWithVault(normTarget)) {
         Logger::critical("Vault directory (" + vaultAbsDir_ + ") cannot overlap with monitored directory: " + normTarget);
         return false;
+    }
+
+    if (!fs::exists(normTarget) || !fs::is_directory(normTarget)) {
+        if (!allowNewFiles && hasBaselinesUnderDir(normTarget)) {
+            Logger::critical("MONITORED ROOT MISSING OFFLINE: Recreating " + normTarget + " for self-healing...");
+            std::error_code ec;
+            if (!fs::create_directories(normTarget, ec) && ec) {
+                Logger::critical("Failed to recreate monitored root " + normTarget + ": " + ec.message());
+                return false;
+            }
+        } else {
+            Logger::critical("Target directory does not exist: " + targetDir);
+            return false;
+        }
     }
 
     Logger::info("Scanning Security Baseline for: " + normTarget);
@@ -386,8 +422,13 @@ bool Vault::initializeBaseline(const std::string& targetDir, bool allowNewFiles)
             if (isInsideVault(entryPath)) continue;
 
             if (entry.is_symlink()) {
-                if (baselineDatabase_.find(entryPath) == baselineDatabase_.end() && !allowNewFiles) {
-                    Logger::warn("UNTRACKED SYMLINK DETECTED (offline drop): " + entryPath);
+                if (!allowNewFiles) {
+                    if (hasBaselinesUnderDir(entryPath)) {
+                        Logger::critical("OFFLINE DIRECTORY SYMLINK SWAP DETECTED: Removing " + entryPath + " for restoration");
+                        unlink(entryPath.c_str());
+                    } else if (baselineDatabase_.find(entryPath) == baselineDatabase_.end()) {
+                        Logger::warn("UNTRACKED SYMLINK DETECTED (offline drop): " + entryPath);
+                    }
                 }
                 continue;
             }
@@ -494,6 +535,17 @@ std::vector<FileMetadata> Vault::getBaselinesUnderDir(const std::string& dirPath
         }
     }
     return result;
+}
+
+bool Vault::hasBaselinesUnderDir(const std::string& dirPath) const {
+    std::string normDir = normalizeNoFollow(dirPath);
+    for (const auto& [path, meta] : baselineDatabase_) {
+        (void)meta;
+        if (isPathUnder(path, normDir)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 std::vector<FileMetadata> Vault::getAllBaselines() const {

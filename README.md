@@ -8,7 +8,7 @@
   <img src="https://img.shields.io/badge/Platform-Red_Hat_Enterprise_Linux-EE0000?style=for-the-badge&logo=redhat&logoColor=white" />
   <img src="https://img.shields.io/badge/Kernel_Subsystem-sys%2Finotify.h-FCC624?style=for-the-badge&logo=linux&logoColor=black" />
   <img src="https://img.shields.io/badge/Cryptography-OpenSSL_SHA--256-38BDF8?style=for-the-badge&logo=openssl&logoColor=white" />
-  <img src="https://img.shields.io/badge/Tests-13_Security_Cases-10B981?style=for-the-badge" />
+  <img src="https://img.shields.io/badge/Tests-16_Security_Cases-10B981?style=for-the-badge" />
   <img src="https://img.shields.io/badge/Service-systemd_daemon-success?style=for-the-badge&logo=systemd&logoColor=white" />
 </p>
 
@@ -63,12 +63,12 @@
   sudo apt-get update && sudo apt-get install -y g++ make libssl-dev pkg-config
   ```
 
-### 2. Build & Run Automated Security Test Suite (13 Tests)
+### 2. Build & Run Automated Security Test Suite (16 Tests)
 ```bash
 make clean && make
 make test
 ```
-The test suite (`tests/test_tamper.sh`) verifies: content overwrite, immediate `chmod 777`, `rm` deletion, `mv` rename bypass, symlink-swap (`/etc/passwd` & baseline targets), `rm -rf` subdirectory resurrection, untracked file alerts, moved-in directory scanning, offline tamper reconciliation, offline drop rejection, FIFO non-blocking recovery, vault tamper refusal, and fail-closed baseline corruption handling.
+The test suite (`tests/test_tamper.sh`) verifies: content overwrite, immediate `chmod 777`, `rm` deletion, `mv` rename bypass, symlink-swap (`/etc/passwd` & baseline targets), `rm -rf` subdirectory resurrection, untracked file alerts, moved-in directory scanning, offline tamper reconciliation, offline drop rejection, FIFO non-blocking recovery, spoofed `.phoenix_tmp.` filename alerting, offline directory-symlink swap recovery, offline monitored-root deletion recovery, vault tamper refusal, and fail-closed baseline corruption handling.
 
 ---
 
@@ -94,13 +94,13 @@ The test suite (`tests/test_tamper.sh`) verifies: content overwrite, immediate `
 ### Configuration (`config/phoenix.conf`)
 ```ini
 [general]
-vault_dir = /var/lib/phoenix-linux/vault
+vault_dir = .vault
 auto_rollback = true
 
 [directories]
 /tmp/test_protected
 ```
-- `vault_dir`: Path for `.baseline.db` and `snapshots/` (must not overlap with any monitored directory).
+- `vault_dir`: Path for `.baseline.db`, `.phoenix.lock`, and `snapshots/` (must not overlap with any monitored directory; for `systemd` production deployments use `/var/lib/phoenix-linux/vault`).
 - `auto_rollback`: `true` enables automatic self-healing; `false` runs in detection + audit-only mode.
 
 ### Systemd Deployment
@@ -109,18 +109,25 @@ sudo make install
 sudo systemctl daemon-reload
 sudo systemctl enable --now phoenix-linux
 ```
+> **Note:** `phoenix-linux.service` sets `ProtectSystem=full` (which mounts `/etc`, `/usr`, and `/boot` read-only). If you configure Phoenix-Linux to protect and auto-heal files under `/etc`, add `ReadWritePaths=/etc/<your-target>` to the `[Service]` unit override (`systemctl edit phoenix-linux`).
 
 ---
 
 ## 🛡️ Threat Model & Known Limitations
 
 ### What Phoenix-Linux Protects Against
-- Unauthorized file modifications, `chmod`/`chown` tampering, `rm` deletions, `mv` moves, `rm -rf` subdirectory deletions, symlink swaps, FIFO DoS probes, and offline tampering while the daemon is stopped.
+- Unauthorized file modifications, `chmod`/`chown` tampering, `rm` deletions, `mv` moves, `rm -rf` subdirectory deletions, symlink swaps (including offline directory-symlink swaps and missing root recreation), FIFO DoS probes, and offline tampering while the daemon is stopped.
 
 ### Honest Limitations
+- **Adding New Directories After Initial Bootstrap:** Once `.baseline.db` exists, newly added files or newly added directories are flagged as untracked rather than auto-trusted. Run with `--rebaseline` after intentional configuration changes to snapshot the new paths.
 - **Local Root / Vault Access:** `.baseline.sha256` is an integrity checksum co-located in `vault_dir`; an attacker with root access who modifies *both* `.baseline.db` and `.baseline.sha256` (or `snapshots/`) simultaneously can bypass offline verification unless the vault is stored on separate read-only/root-protected storage or signed with an external HSM/key.
 - **Hardlinks:** Modifying a monitored file via a hardlink created outside the monitored directory does not emit an `inotify` event on the watched directory; periodic `reconcileAll()` or `mount` boundaries are required to catch external hardlink writes.
-- **Linux Kernel Only:** Relies on `<sys/inotify.h>` and POSIX file descriptors (`O_NOFOLLOW`, `fchown`, `fchmod`), targeting RHEL / Fedora / Ubuntu / WSL 2.
+- **Linux Kernel Only:** Relies on `<sys/inotify.h>` and POSIX file descriptors (`O_NOFOLLOW`, `fchown`, `fchmod`, `flock`), targeting RHEL / Fedora / Ubuntu / WSL 2.
+
+---
+
+## 📄 License
+See [`LICENSE`](LICENSE) for licensing details.
 
 ---
 

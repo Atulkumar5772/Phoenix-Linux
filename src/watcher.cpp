@@ -133,17 +133,14 @@ void Watcher::processEvents(char* buffer, ssize_t numBytes) {
                 }
             } else {
                 std::string name(event->name);
-                // Ignore our own atomic staging temp files
-                if (name.find(".phoenix_tmp.") == std::string::npos) {
-                    std::string fullPath = Vault::normalizeNoFollow((fs::path(dirPath) / name).string());
+                std::string fullPath = Vault::normalizeNoFollow((fs::path(dirPath) / name).string());
 
-                    if ((event->mask & IN_ISDIR) && (event->mask & (IN_CREATE | IN_MOVED_TO))) {
-                        addWatch(fullPath, true);
-                    }
+                if ((event->mask & IN_ISDIR) && (event->mask & (IN_CREATE | IN_MOVED_TO))) {
+                    addWatch(fullPath, true);
+                }
 
-                    if (eventCallback_) {
-                        eventCallback_(fullPath, event->mask);
-                    }
+                if (eventCallback_) {
+                    eventCallback_(fullPath, event->mask);
                 }
             }
         }

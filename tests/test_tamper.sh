@@ -89,7 +89,7 @@ assert_restored() {
   exit 1
 }
 
-echo "[TEST] Running Phoenix-Linux Security & Self-Healing Test Suite (13 Tests)..."
+echo "[TEST] Running Phoenix-Linux Security & Self-Healing Test Suite (16 Tests)..."
 
 # Test 1: Content Tampering
 echo "HACKED_CONTENT" > "$TARGET_FILE"
@@ -181,6 +181,45 @@ if ! grep -q "VAULT TAMPER DETECTED" "$LOG_FILE"; then
   exit 1
 fi
 
+# Test 14: Attacker file named *.phoenix_tmp.* is NOT hidden from untracked alert
+echo "sneaky" > "$PROTECTED_DIR/evil.phoenix_tmp.file"
+sleep 0.2
+if grep -q "evil.phoenix_tmp.file" "$LOG_FILE"; then
+  echo "[PASS] Test 14: Spoofed .phoenix_tmp. Filename Alerted"
+else
+  echo "[FAIL] Test 14: Spoofed .phoenix_tmp. filename bypassed alert"
+  cat "$LOG_FILE"
+  exit 1
+fi
+
+# Restore valid snapshot via --rebaseline for clean offline dir-symlink & root-delete tests
+stop_daemon
+printf "DB_HOST=10.0.0.1\nAPI_MODE=strict\n" > "$TARGET_FILE"
+chmod 0640 "$TARGET_FILE"
+"$BIN" --config "$CONF_FILE" --rebaseline > "$LOG_FILE" 2>&1 &
+DAEMON_PID=$!
+for _ in $(seq 1 40); do
+  if grep -q "Event Loop active" "$LOG_FILE" 2>/dev/null; then break; fi
+  sleep 0.1
+done
+
+# Test 15: Offline Directory-Symlink Swap Recovery
+stop_daemon
+rm -rf "$SUB_DIR"
+ATTACKER_DIR="$TMP_ROOT/attacker_dir"
+mkdir -p "$ATTACKER_DIR"
+echo "EVIL_NESTED" > "$ATTACKER_DIR/nested.conf"
+ln -s "$ATTACKER_DIR" "$SUB_DIR"
+start_daemon
+assert_restored "Test 15: Offline Directory-Symlink Swap Recovery" "$NESTED_FILE" "$NESTED_HASH" "600"
+
+# Test 16: Offline Monitored Root Deletion Recovery
+stop_daemon
+rm -rf "$PROTECTED_DIR"
+start_daemon
+assert_restored "Test 16: Offline Monitored Root Deletion Recovery" "$TARGET_FILE" "$ORIG_HASH" "640"
+
+# Test 13b: Corrupted Baseline DB Fails Closed (Non-Zero Exit)
 stop_daemon
 echo "CORRUPTED_DB" >> "$VAULT_DIR/.baseline.db"
 if "$BIN" --config "$CONF_FILE" > "$LOG_FILE" 2>&1; then
@@ -191,4 +230,4 @@ else
   echo "[PASS] Test 13: Poisoned Vault Refused & Corrupted Baseline DB Fails Closed"
 fi
 
-echo "[DONE] ALL 13 PHOENIX-LINUX SECURITY TESTS PASSED!"
+echo "[DONE] ALL 16 PHOENIX-LINUX SECURITY TESTS PASSED!"

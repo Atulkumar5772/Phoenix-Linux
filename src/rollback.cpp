@@ -63,6 +63,21 @@ RollbackEngine::RollbackEngine(Vault& vault,
       autoRollback_(autoRollback),
       auditLogPath_(auditLogPath) {}
 
+bool RollbackEngine::isInternalTempPath(const std::string& path) {
+    std::lock_guard<std::mutex> lock(tempMutex_);
+    return activeTempPaths_.find(path) != activeTempPaths_.end();
+}
+
+void RollbackEngine::registerTempPath(const std::string& path) {
+    std::lock_guard<std::mutex> lock(tempMutex_);
+    activeTempPaths_.insert(path);
+}
+
+void RollbackEngine::unregisterTempPath(const std::string& path) {
+    std::lock_guard<std::mutex> lock(tempMutex_);
+    activeTempPaths_.erase(path);
+}
+
 void RollbackEngine::appendAuditEvent(const std::string& eventType,
                                       const std::string& target,
                                       const std::string& outcome) const {
@@ -181,8 +196,10 @@ bool RollbackEngine::restoreContentAndMetadata(const std::string& filepath, cons
     }
 
     std::string tempPath = filepath + ".phoenix_tmp." + generateSecureHexSuffix();
+    registerTempPath(tempPath);
     int dstFd = open(tempPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (dstFd < 0) {
+        unregisterTempPath(tempPath);
         close(srcFd);
         Logger::critical("Failed to create secure staging file " + tempPath);
         failedRollbacks_++;
@@ -210,6 +227,7 @@ bool RollbackEngine::restoreContentAndMetadata(const std::string& filepath, cons
     if (!copyOk) {
         close(dstFd);
         unlink(tempPath.c_str());
+        unregisterTempPath(tempPath);
         Logger::critical("Failed copying vault bytes for " + filepath);
         failedRollbacks_++;
         return false;
@@ -228,10 +246,12 @@ bool RollbackEngine::restoreContentAndMetadata(const std::string& filepath, cons
 
     if (std::rename(tempPath.c_str(), filepath.c_str()) != 0) {
         unlink(tempPath.c_str());
+        unregisterTempPath(tempPath);
         Logger::critical("Atomic rename rollback failed on " + filepath);
         failedRollbacks_++;
         return false;
     }
+    unregisterTempPath(tempPath);
     fsyncParentDir(filepath);
 
     Logger::restore("PHOENIX RESURRECTION COMPLETE: Restored authentic state for: " + filepath);
@@ -341,14 +361,31 @@ void RollbackEngine::reconcileAll(const std::vector<std::string>& monitoredRoots
 
     auto all = vault_.getAllBaselines();
     for (const auto& meta : all) {
-        bool inScope = false;
+        std::string matchedRoot;
         for (const auto& root : normRoots) {
             if (Vault::isPathUnder(meta.path, root)) {
-                inScope = true;
+                matchedRoot = root;
                 break;
             }
         }
-        if (!inScope) continue;
+        if (matchedRoot.empty()) continue;
+
+        // Check every intermediate directory component under matchedRoot for symlink swap
+        fs::path rel = fs::path(meta.path).lexically_relative(matchedRoot);
+        fs::path cur = matchedRoot;
+        for (const auto& part : rel.parent_path()) {
+            cur /= part;
+            struct stat st;
+            if (lstat(cur.c_str(), &st) == 0 && S_ISLNK(st.st_mode)) {
+                Logger::critical("SYMLINKED PARENT DIRECTORY DETECTED: " + cur.string());
+                if (autoRollback_) {
+                    unlink(cur.c_str());
+                    std::error_code ec;
+                    fs::create_directories(cur, ec);
+                    if (watcher_) watcher_->addWatch(cur.string(), true);
+                }
+            }
+        }
 
         bool hashMismatch = false, permMismatch = false, ownerMismatch = false;
         if (!vault_.verifyIntegrity(meta.path, hashMismatch, permMismatch, ownerMismatch)) {
@@ -377,7 +414,7 @@ void RollbackEngine::reconcileAll(const std::vector<std::string>& monitoredRoots
 
 bool RollbackEngine::autoHeal(const std::string& filepath, uint32_t inotifyMask) {
     std::string normPath = Vault::normalizeNoFollow(filepath);
-    if (vault_.isInsideVault(normPath)) {
+    if (vault_.isInsideVault(normPath) || isInternalTempPath(normPath)) {
         return true;
     }
 
