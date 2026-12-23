@@ -30,4 +30,13 @@ clean:
 	rm -rf $(BUILD_DIR) $(BIN_DIR)
 	@echo "\033[1;33m[*] Cleaned build artifacts.\033[0m"
 
-.PHONY: all clean
+install: $(TARGET)
+	install -d /usr/local/bin /etc/phoenix-linux /var/lib/phoenix-linux
+	install -m 0755 $(TARGET) /usr/local/bin/phoenix-linux
+	install -m 0644 config/phoenix.conf /etc/phoenix-linux/phoenix.conf
+	@echo "\033[1;32m[+] Installed binary to /usr/local/bin/phoenix-linux\033[0m"
+
+test: $(TARGET)
+	bash tests/test_tamper.sh
+
+.PHONY: all clean install test

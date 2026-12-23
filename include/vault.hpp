@@ -34,8 +34,11 @@ public:
     // Create a secure backup copy inside vault
     bool createSnapshot(const std::string& sourceFile);
 
-    // Check if live file matches baseline hash
-    bool verifyIntegrity(const std::string& filepath, bool& outHashMismatch, bool& outPermMismatch);
+    // Check if live file matches baseline hash, permissions, and ownership
+    bool verifyIntegrity(const std::string& filepath,
+                         bool& outHashMismatch,
+                         bool& outPermMismatch,
+                         bool& outOwnerMismatch);
 
     // Get baseline metadata for rollback
     bool getBaseline(const std::string& filepath, FileMetadata& outMeta) const;

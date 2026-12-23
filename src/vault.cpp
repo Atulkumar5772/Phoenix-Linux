@@ -4,7 +4,6 @@
 #include <sstream>
 #include <iomanip>
 #include <openssl/evp.h>
-#include <openssl/sha.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -12,6 +11,7 @@ Vault::Vault(const std::string& vaultStorageDir) : vaultDir_(vaultStorageDir) {
     if (!fs::exists(vaultDir_)) {
         fs::create_directories(vaultDir_);
     }
+    chmod(vaultDir_.c_str(), 0700);
 }
 
 std::string Vault::calculateSHA256(const std::string& filepath) {
@@ -50,11 +50,14 @@ std::string Vault::calculateSHA256(const std::string& filepath) {
 
 bool Vault::captureMetadata(const std::string& filepath, FileMetadata& outMeta) {
     struct stat st;
-    if (stat(filepath.c_str(), &st) != 0) {
+    if (lstat(filepath.c_str(), &st) != 0) {
         return false;
     }
+    if (S_ISLNK(st.st_mode)) {
+        return false; // Reject symlinks to prevent symlink-swap attacks
+    }
 
-    outMeta.path = filepath;
+    outMeta.path = fs::path(filepath).lexically_normal().string();
     outMeta.permissions = st.st_mode & 07777; // Capture permission bits + SUID/SGID
     outMeta.uid = st.st_uid;
     outMeta.gid = st.st_gid;
@@ -108,8 +111,8 @@ bool Vault::initializeBaseline(const std::string& targetDir) {
 
     try {
         for (const auto& entry : fs::recursive_directory_iterator(targetDir)) {
-            if (entry.is_regular_file()) {
-                std::string filePath = entry.path().string();
+            if (entry.is_regular_file() && !entry.is_symlink()) {
+                std::string filePath = entry.path().lexically_normal().string();
                 FileMetadata meta;
                 if (captureMetadata(filePath, meta)) {
                     baselineDatabase_[filePath] = meta;
@@ -128,18 +131,23 @@ bool Vault::initializeBaseline(const std::string& targetDir) {
     return true;
 }
 
-bool Vault::verifyIntegrity(const std::string& filepath, bool& outHashMismatch, bool& outPermMismatch) {
+bool Vault::verifyIntegrity(const std::string& filepath,
+                            bool& outHashMismatch,
+                            bool& outPermMismatch,
+                            bool& outOwnerMismatch) {
     outHashMismatch = false;
     outPermMismatch = false;
+    outOwnerMismatch = false;
 
-    auto it = baselineDatabase_.find(filepath);
+    std::string normPath = fs::path(filepath).lexically_normal().string();
+    auto it = baselineDatabase_.find(normPath);
     if (it == baselineDatabase_.end()) {
         return false; // Not in baseline
     }
 
     FileMetadata currentMeta;
-    if (!captureMetadata(filepath, currentMeta)) {
-        // File may have been deleted!
+    if (!captureMetadata(normPath, currentMeta)) {
+        // File may have been deleted or replaced with a symlink!
         outHashMismatch = true;
         return true;
     }
@@ -150,12 +158,16 @@ bool Vault::verifyIntegrity(const std::string& filepath, bool& outHashMismatch, 
     if (currentMeta.permissions != it->second.permissions) {
         outPermMismatch = true;
     }
+    if (currentMeta.uid != it->second.uid || currentMeta.gid != it->second.gid) {
+        outOwnerMismatch = true;
+    }
 
     return true;
 }
 
 bool Vault::getBaseline(const std::string& filepath, FileMetadata& outMeta) const {
-    auto it = baselineDatabase_.find(filepath);
+    std::string normPath = fs::path(filepath).lexically_normal().string();
+    auto it = baselineDatabase_.find(normPath);
     if (it != baselineDatabase_.end()) {
         outMeta = it->second;
         return true;

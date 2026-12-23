@@ -4,6 +4,8 @@
 #include <poll.h>
 #include <filesystem>
 #include <cstring>
+#include <cerrno>
+#include <vector>
 #include <iostream>
 
 namespace fs = std::filesystem;
@@ -36,9 +38,10 @@ bool Watcher::addWatch(const std::string& directoryPath, bool recursive) {
         return false;
     }
 
-    uint32_t mask = IN_MODIFY | IN_DELETE | IN_ATTRIB | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE_SELF;
+    uint32_t mask = IN_CLOSE_WRITE | IN_DELETE | IN_ATTRIB | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE_SELF;
 
-    auto attachWatch = [this, mask](const std::string& path) {
+    auto attachWatch = [this, mask](const std::string& rawPath) {
+        std::string path = fs::path(rawPath).lexically_normal().string();
         if (pathDescriptors_.find(path) != pathDescriptors_.end()) {
             return;
         }
@@ -48,7 +51,7 @@ bool Watcher::addWatch(const std::string& directoryPath, bool recursive) {
             pathDescriptors_[path] = wd;
             Logger::info("  [Kernel Watch Attached] " + path + " (wd: " + std::to_string(wd) + ")");
         } else {
-            Logger::warn("Could not attach watch to: " + path);
+            Logger::warn("Could not attach watch to: " + path + " (errno=" + std::to_string(errno) + ")");
         }
     };
 
@@ -78,11 +81,15 @@ void Watcher::processEvents(char* buffer, ssize_t numBytes) {
     while (i < numBytes) {
         struct inotify_event* event = reinterpret_cast<struct inotify_event*>(&buffer[i]);
 
+        if (event->mask & IN_Q_OVERFLOW) {
+            Logger::critical("Kernel inotify event queue overflowed! Some filesystem events may have been dropped.");
+        }
+
         if (event->len > 0) {
             auto it = watchDescriptors_.find(event->wd);
             if (it != watchDescriptors_.end()) {
                 std::string dirPath = it->second;
-                std::string fullPath = (fs::path(dirPath) / event->name).string();
+                std::string fullPath = (fs::path(dirPath) / event->name).lexically_normal().string();
 
                 if ((event->mask & IN_ISDIR) && (event->mask & IN_CREATE)) {
                     addWatch(fullPath, true);
@@ -107,7 +114,7 @@ void Watcher::startWatching(const std::atomic<bool>& runningFlag) {
     Logger::success("Kernel Inotify Event Loop active. Listening for real-time file tampering...");
 
     const size_t BUF_LEN = 1024 * (sizeof(struct inotify_event) + 16);
-    char buffer[BUF_LEN];
+    std::vector<char> buffer(BUF_LEN);
 
     struct pollfd pfd;
     pfd.fd = inotifyFd_;
@@ -118,9 +125,9 @@ void Watcher::startWatching(const std::atomic<bool>& runningFlag) {
 
         if (pollResult > 0) {
             if (pfd.revents & POLLIN) {
-                ssize_t numBytes = read(inotifyFd_, buffer, BUF_LEN);
+                ssize_t numBytes = read(inotifyFd_, buffer.data(), buffer.size());
                 if (numBytes > 0) {
-                    processEvents(buffer, numBytes);
+                    processEvents(buffer.data(), numBytes);
                 }
             }
         } else if (pollResult < 0 && errno != EINTR) {

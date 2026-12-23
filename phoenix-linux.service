@@ -1,21 +1,23 @@
 [Unit]
 Description=Phoenix-Linux Kernel inotify File Integrity & Autonomous Self-Healing Daemon
-Documentation=https://github.com/your-username/phoenix-linux
-After=network.target
+Documentation=https://github.com/Atulkumar5772/Phoenix-Linux
+After=local-fs.target
 
 [Service]
 Type=simple
 User=root
-WorkingDirectory=/mnt/e/Internship/phoenix-linux
-ExecStart=/mnt/e/Internship/phoenix-linux/bin/phoenix-linux --config /mnt/e/Internship/phoenix-linux/config/phoenix.conf
+WorkingDirectory=/var/lib/phoenix-linux
+ExecStart=/usr/local/bin/phoenix-linux --config /etc/phoenix-linux/phoenix.conf
 Restart=always
 RestartSec=3s
 KillSignal=SIGTERM
 TimeoutStopSec=10s
 
-# Security Hardening
+# Security Hardening (allows healing monitored system paths while locking down /home & kernel tunables)
 ProtectHome=read-only
-ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+NoNewPrivileges=yes
 
 [Install]
 WantedBy=multi-user.target

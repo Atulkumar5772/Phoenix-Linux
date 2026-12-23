@@ -3,16 +3,19 @@
 
 #include "vault.hpp"
 #include <string>
-#include <unordered_set>
+#include <unordered_map>
 #include <mutex>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 
 struct SecurityStats {
     uint64_t totalEvents = 0;
     uint64_t contentRollbacks = 0;
     uint64_t permissionRollbacks = 0;
+    uint64_t ownershipRollbacks = 0;
     uint64_t deletionRollbacks = 0;
+    uint64_t failedRollbacks = 0;
 };
 
 class RollbackEngine {
@@ -22,9 +25,9 @@ public:
     // Main self-healing function
     bool autoHeal(const std::string& filepath, uint32_t inotifyMask);
 
-    // Anti-Loop Protection methods
+    // Anti-Loop Protection methods (time-windowed suppression)
     bool isSuppressed(const std::string& filepath);
-    void suppressEvent(const std::string& filepath);
+    void suppressEvent(const std::string& filepath, int durationMs = 100);
     void unsuppressEvent(const std::string& filepath);
 
     // Audit & Attack Statistics
@@ -34,14 +37,16 @@ public:
 
 private:
     Vault& vault_;
-    std::unordered_set<std::string> suppressedFiles_;
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point> suppressedUntil_;
     std::mutex suppressMutex_;
 
     // Attack & Rollback Counters
     std::atomic<uint64_t> totalEvents_{0};
     std::atomic<uint64_t> contentRollbacks_{0};
     std::atomic<uint64_t> permissionRollbacks_{0};
+    std::atomic<uint64_t> ownershipRollbacks_{0};
     std::atomic<uint64_t> deletionRollbacks_{0};
+    std::atomic<uint64_t> failedRollbacks_{0};
 
     bool restoreContentAndMetadata(const std::string& filepath, const FileMetadata& baseline);
 };

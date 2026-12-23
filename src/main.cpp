@@ -13,7 +13,6 @@ std::atomic<bool> g_running(true);
 
 void signalHandler(int signum) {
     if (signum == SIGINT || signum == SIGTERM) {
-        Logger::warn("Shutdown signal received! Gracefully stopping Phoenix-Linux...");
         g_running = false;
     }
 }
