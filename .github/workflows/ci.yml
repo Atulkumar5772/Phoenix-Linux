@@ -7,7 +7,65 @@ on:
     branches: [ main ]
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install shellcheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+
+      - name: Lint shell scripts
+        run: shellcheck tests/*.sh scripts/demo.sh
+
   build-and-test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cxx: [g++, clang++]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ clang libssl-dev pkg-config python3
+
+      - name: Build release binary (${{ matrix.cxx }})
+        run: make clean && make CXX=${{ matrix.cxx }}
+
+      - name: Run C++ unit tests (${{ matrix.cxx }})
+        run: make unit-test CXX=${{ matrix.cxx }}
+
+      - name: Run 20 tamper + 10 Phase 2 + 10 CLI integration suites (g++)
+        if: matrix.cxx == 'g++'
+        run: make test CXX=g++
+
+      - name: Fuzz tamper stress smoke (g++)
+        if: matrix.cxx == 'g++'
+        env:
+          PHOENIX_FUZZ_ITERS: 12
+        run: make fuzz CXX=g++
+
+      - name: Benchmark suite (g++)
+        if: matrix.cxx == 'g++'
+        run: make bench CXX=g++
+
+      - name: Demo script smoke test (g++)
+        if: matrix.cxx == 'g++'
+        run: make demo CXX=g++
+
+      - name: Source archive packaging check (g++)
+        if: matrix.cxx == 'g++'
+        run: |
+          make dist
+          ls -lh dist/
+          tar -tzf dist/phoenix-linux-2.2.0.tar.gz | head -40
+
+  sanitizers:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -15,20 +73,31 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++ libssl-dev pkg-config shellcheck
+          sudo apt-get install -y g++ libssl-dev pkg-config python3
 
-      - name: Lint test scripts
-        run: shellcheck tests/test_tamper.sh
-
-      - name: Build release binary (-Wall -Wextra)
-        run: make clean && make
-
-      - name: Run 9-case security & tamper test suite
-        run: make test
-
-      - name: Build & test with AddressSanitizer + UBSan
+      - name: Build with AddressSanitizer + UBSan
         run: |
           make clean
-          make CXXFLAGS="-std=c++17 -Wall -Wextra -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Iinclude" \
-               LDFLAGS="-fsanitize=address,undefined -pthread -lssl -lcrypto"
-          make test
+          make CXXFLAGS="-std=c++17 -Wall -Wextra -O1 -g -Iinclude -fstack-protector-strong -fPIE -fsanitize=address,undefined -fno-omit-frame-pointer" \
+               LDFLAGS="-pie -Wl,-z,relro,-z,now -pthread -fsanitize=address,undefined -lssl -lcrypto"
+          make CXXFLAGS="-std=c++17 -Wall -Wextra -O1 -g -Iinclude -fstack-protector-strong -fPIE -fsanitize=address,undefined -fno-omit-frame-pointer" \
+               LDFLAGS="-pie -Wl,-z,relro,-z,now -pthread -fsanitize=address,undefined -lssl -lcrypto" \
+               unit-test
+
+      - name: Run all suites under ASan + UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=0:log_path=/tmp/asan_ci
+          UBSAN_OPTIONS: print_stacktrace=1:log_path=/tmp/ubsan_ci
+          PHOENIX_FUZZ_ITERS: 8
+        run: |
+          rm -f /tmp/asan_ci* /tmp/ubsan_ci*
+          bash tests/test_tamper.sh
+          bash tests/test_phase2.sh
+          bash tests/test_cli.sh
+          bash tests/fuzz_tamper.sh
+          if ls /tmp/asan_ci* /tmp/ubsan_ci* 2>/dev/null; then
+            echo "Sanitizer reports detected:"
+            cat /tmp/asan_ci* /tmp/ubsan_ci* 2>/dev/null || true
+            exit 1
+          fi
+          echo "No ASan/UBSan reports."

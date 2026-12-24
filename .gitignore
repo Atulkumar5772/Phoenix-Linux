@@ -4,9 +4,11 @@ build/
 *.o
 *.out
 
-# Runtime Snapshot Vault & Logs
+# Runtime Snapshot Vault, Logs & Audit Reports
 .vault/
 *.log
+phoenix-audit.json
+dist/
 
 # Test Artifacts & OS junk
 test_protected/

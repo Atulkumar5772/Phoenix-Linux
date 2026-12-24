@@ -3,7 +3,14 @@
 #include <ctime>
 #include <iomanip>
 #include <sstream>
+#include <mutex>
+#include <atomic>
 #include <unistd.h>
+
+namespace {
+std::mutex g_logMutex;
+std::atomic<bool> g_logSilent{false};
+}
 
 #define RESET   "\033[0m"
 #define RED     "\033[1;31m"
@@ -23,7 +30,13 @@ std::string Logger::getCurrentTime() {
     return ss.str();
 }
 
+void Logger::setSilent(bool silent) {
+    g_logSilent.store(silent, std::memory_order_relaxed);
+}
+
 void Logger::log(LogLevel level, const std::string& message) {
+    std::lock_guard<std::mutex> lock(g_logMutex);
+    if (g_logSilent.load(std::memory_order_relaxed)) return;
     std::string timestamp = getCurrentTime();
     const bool useColor = (isatty(STDOUT_FILENO) == 1);
 
@@ -57,6 +70,8 @@ void Logger::restore(const std::string& msg)  { log(LogLevel::RESTORE, msg); }
 void Logger::success(const std::string& msg)  { log(LogLevel::SUCCESS, msg); }
 
 void Logger::banner() {
+    std::lock_guard<std::mutex> lock(g_logMutex);
+    if (g_logSilent.load(std::memory_order_relaxed)) return;
     const bool useColor = (isatty(STDOUT_FILENO) == 1);
     if (useColor) std::cout << CYAN;
     std::cout << R"(

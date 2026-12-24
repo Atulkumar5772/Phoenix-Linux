@@ -21,6 +21,8 @@ public:
     static void restore(const std::string& message);
     static void success(const std::string& message);
     static void banner();
+    // Suppress normal log output in --status/--verify mode.
+    static void setSilent(bool silent);
 
 private:
     static std::string getCurrentTime();

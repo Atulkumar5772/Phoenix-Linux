@@ -6,6 +6,7 @@ if [ ! -x "$BIN" ]; then
   echo "[FAIL] Binary $BIN not found. Run 'make' first."
   exit 1
 fi
+BIN_ABS="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
 
 TMP_ROOT="$(mktemp -d /tmp/phoenix_test.XXXXXX)"
 PROTECTED_DIR="$TMP_ROOT/protected"
@@ -32,7 +33,7 @@ cleanup() {
 trap cleanup EXIT
 
 start_daemon() {
-  "$BIN" --config "$CONF_FILE" > "$LOG_FILE" 2>&1 &
+  ( cd "$TMP_ROOT" && exec "$BIN_ABS" --config "$CONF_FILE" > "$LOG_FILE" 2>&1 ) &
   DAEMON_PID=$!
   for _ in $(seq 1 40); do
     if grep -q "Event Loop active" "$LOG_FILE" 2>/dev/null; then
@@ -89,7 +90,7 @@ assert_restored() {
   exit 1
 }
 
-echo "[TEST] Running Phoenix-Linux Security & Self-Healing Test Suite (16 Tests)..."
+echo "[TEST] Running Phoenix-Linux Security & Self-Healing Test Suite (20 Tests)..."
 
 # Test 1: Content Tampering
 echo "HACKED_CONTENT" > "$TARGET_FILE"
@@ -196,7 +197,7 @@ fi
 stop_daemon
 printf "DB_HOST=10.0.0.1\nAPI_MODE=strict\n" > "$TARGET_FILE"
 chmod 0640 "$TARGET_FILE"
-"$BIN" --config "$CONF_FILE" --rebaseline > "$LOG_FILE" 2>&1 &
+( cd "$TMP_ROOT" && exec "$BIN_ABS" --config "$CONF_FILE" --rebaseline > "$LOG_FILE" 2>&1 ) &
 DAEMON_PID=$!
 for _ in $(seq 1 40); do
   if grep -q "Event Loop active" "$LOG_FILE" 2>/dev/null; then break; fi
@@ -219,10 +220,44 @@ rm -rf "$PROTECTED_DIR"
 start_daemon
 assert_restored "Test 16: Offline Monitored Root Deletion Recovery" "$TARGET_FILE" "$ORIG_HASH" "640"
 
+# Test 17: Offline Monitored Root Symlink Swap Recovery
+stop_daemon
+mv "$PROTECTED_DIR" "$TMP_ROOT/original_root_moved"
+ATTACKER_ROOT="$TMP_ROOT/attacker_root"
+mkdir -p "$ATTACKER_ROOT/sub"
+echo "FAKE_ROOT" > "$ATTACKER_ROOT/secret.conf"
+echo "FAKE_NESTED" > "$ATTACKER_ROOT/sub/nested.conf"
+ln -s "$ATTACKER_ROOT" "$PROTECTED_DIR"
+start_daemon
+assert_restored "Test 17: Offline Monitored Root Symlink Swap Recovery" "$TARGET_FILE" "$ORIG_HASH" "640"
+
+# Test 18: Offline Monitored Root Replaced by Regular File Recovery
+stop_daemon
+rm -rf "$PROTECTED_DIR"
+printf "NOT_A_DIRECTORY\n" > "$PROTECTED_DIR"
+start_daemon
+assert_restored "Test 18: Offline Monitored Root Non-Directory Replacement Recovery" "$TARGET_FILE" "$ORIG_HASH" "640"
+
+# Test 19: Internal staging temp files must not raise false untracked alerts
+if grep -Eq 'UNTRACKED FILE DETECTED.*\.phoenix_tmp\.[0-9a-f]{16}' "$LOG_FILE"; then
+  echo "[FAIL] Test 19: Internal staging temp files raised false untracked alerts"
+  cat "$LOG_FILE"
+  exit 1
+else
+  echo "[PASS] Test 19: No False Untracked Alerts From Internal Staging Files"
+fi
+
+# Test 20: Offline Nested Directory Replaced by Regular File Recovery
+stop_daemon
+rm -rf "$SUB_DIR"
+printf "NOT_A_DIRECTORY\n" > "$SUB_DIR"
+start_daemon
+assert_restored "Test 20: Offline Nested Directory Non-Directory Replacement Recovery" "$NESTED_FILE" "$NESTED_HASH" "600"
+
 # Test 13b: Corrupted Baseline DB Fails Closed (Non-Zero Exit)
 stop_daemon
 echo "CORRUPTED_DB" >> "$VAULT_DIR/.baseline.db"
-if "$BIN" --config "$CONF_FILE" > "$LOG_FILE" 2>&1; then
+if ( cd "$TMP_ROOT" && exec "$BIN_ABS" --config "$CONF_FILE" > "$LOG_FILE" 2>&1 ); then
   echo "[FAIL] Test 13b: Corrupted baseline DB should fail-closed (non-zero exit)"
   cat "$LOG_FILE"
   exit 1
@@ -230,4 +265,4 @@ else
   echo "[PASS] Test 13: Poisoned Vault Refused & Corrupted Baseline DB Fails Closed"
 fi
 
-echo "[DONE] ALL 16 PHOENIX-LINUX SECURITY TESTS PASSED!"
+echo "[DONE] ALL 20 PHOENIX-LINUX SECURITY TESTS PASSED!"

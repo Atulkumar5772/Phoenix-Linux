@@ -7,6 +7,7 @@
 #include <cstring>
 #include <cerrno>
 #include <vector>
+#include <chrono>
 
 namespace fs = std::filesystem;
 
@@ -26,6 +27,7 @@ bool Watcher::isValid() const {
 }
 
 void Watcher::removeWatchDescriptor(int wd) {
+    std::lock_guard<std::mutex> lock(watchMutex_);
     auto it = watchDescriptors_.find(wd);
     if (it != watchDescriptors_.end()) {
         pathDescriptors_.erase(it->second);
@@ -34,8 +36,10 @@ void Watcher::removeWatchDescriptor(int wd) {
 }
 
 void Watcher::stopWatching() {
+    std::lock_guard<std::mutex> lock(watchMutex_);
     if (inotifyFd_ >= 0) {
         for (const auto& [wd, path] : watchDescriptors_) {
+            (void)path;
             inotify_rm_watch(inotifyFd_, wd);
         }
         watchDescriptors_.clear();
@@ -46,6 +50,7 @@ void Watcher::stopWatching() {
 }
 
 bool Watcher::addWatch(const std::string& directoryPath, bool recursive) {
+    std::lock_guard<std::mutex> lock(watchMutex_);
     std::string normDir = Vault::normalizeDir(directoryPath);
     std::error_code ec;
     if (inotifyFd_ < 0 || !fs::exists(normDir, ec) || !fs::is_directory(normDir, ec)) {
@@ -99,6 +104,11 @@ void Watcher::setOverflowCallback(OverflowCallback callback) {
     overflowCallback_ = std::move(callback);
 }
 
+void Watcher::setPeriodicCallback(PeriodicCallback callback, int intervalMs) {
+    periodicCallback_ = std::move(callback);
+    periodicIntervalMs_ = intervalMs;
+}
+
 void Watcher::processEvents(char* buffer, ssize_t numBytes) {
     ssize_t i = 0;
     while (i < numBytes) {
@@ -119,12 +129,20 @@ void Watcher::processEvents(char* buffer, ssize_t numBytes) {
             continue;
         }
 
-        auto it = watchDescriptors_.find(event->wd);
-        if (it != watchDescriptors_.end()) {
-            std::string dirPath = it->second;
+        std::string dirPath;
+        bool foundWatch = false;
+        {
+            std::lock_guard<std::mutex> lock(watchMutex_);
+            auto it = watchDescriptors_.find(event->wd);
+            if (it != watchDescriptors_.end()) {
+                dirPath = it->second;
+                foundWatch = true;
+            }
+        }
 
+        if (foundWatch) {
             if (event->len == 0) {
-                // Directory-level self event (e.g. watched subdir deleted or moved)
+                // Watch belongs to a directory that was itself deleted or moved
                 if (event->mask & (IN_DELETE_SELF | IN_MOVE_SELF)) {
                     removeWatchDescriptor(event->wd);
                     if (eventCallback_) {
@@ -164,6 +182,7 @@ void Watcher::startWatching(const volatile sig_atomic_t& runningFlag) {
     pfd.fd = inotifyFd_;
     pfd.events = POLLIN;
 
+    auto lastPeriodic = std::chrono::steady_clock::now();
     while (runningFlag) {
         int pollResult = poll(&pfd, 1, 200);
 
@@ -177,6 +196,14 @@ void Watcher::startWatching(const volatile sig_atomic_t& runningFlag) {
         } else if (pollResult < 0 && errno != EINTR) {
             Logger::critical("Poll error in watcher loop (errno=" + std::to_string(errno) + ")");
             break;
+        }
+
+        if (periodicCallback_ && periodicIntervalMs_ > 0) {
+            auto now = std::chrono::steady_clock::now();
+            if (now - lastPeriodic >= std::chrono::milliseconds(periodicIntervalMs_)) {
+                lastPeriodic = now;
+                periodicCallback_();
+            }
         }
     }
 

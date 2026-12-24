@@ -7,6 +7,7 @@
 struct AppConfig {
     std::string vaultDir = ".vault";
     bool autoRollback = true;
+    int reconcileIntervalSec = 30;
     std::vector<std::string> monitoredDirectories;
 };
 

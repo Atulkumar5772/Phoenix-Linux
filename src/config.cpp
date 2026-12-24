@@ -39,6 +39,15 @@ bool ConfigParser::loadConfig(const std::string& configPath, AppConfig& outConfi
                     outConfig.vaultDir = value;
                 } else if (key == "auto_rollback") {
                     outConfig.autoRollback = (value == "true" || value == "1");
+                } else if (key == "reconcile_interval") {
+                    try {
+                        long parsed = std::stol(value);
+                        if (parsed >= 1 && parsed <= 86400) {
+                            outConfig.reconcileIntervalSec = static_cast<int>(parsed);
+                        }
+                    } catch (...) {
+                        // Keep default on malformed value
+                    }
                 }
             }
         } else if (currentSection == "directories") {
