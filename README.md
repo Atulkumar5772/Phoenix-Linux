@@ -10,6 +10,7 @@
   <img src="https://img.shields.io/badge/Cryptography-OpenSSL_SHA--256-38BDF8?style=for-the-badge&logo=openssl&logoColor=white" />
   <img src="https://img.shields.io/badge/Tests-40_Integration_+_Unit_+_Fuzz-10B981?style=for-the-badge" />
   <img src="https://img.shields.io/badge/Service-systemd_daemon-success?style=for-the-badge&logo=systemd&logoColor=white" />
+  <img src="https://img.shields.io/badge/License-MIT-yellow?style=for-the-badge" />
 </p>
 
 <p align="center">
@@ -196,7 +197,7 @@ sudo systemctl enable --now phoenix-linux
 ---
 
 ## 📄 License
-See [`LICENSE`](LICENSE) for licensing details.
+MIT License. See [`LICENSE`](LICENSE) for the full text.
 
 ---
 
